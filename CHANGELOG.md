@@ -11,6 +11,8 @@ operator-facing summary.
 
 ## [Unreleased]
 
+## [0.9.1] - 2026-12-14
+
 ### Added
 
 - **The catalog has `nosi ubuntu-2610-rocm`.** Ubuntu 26.10 with ROCm and
