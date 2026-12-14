@@ -94,7 +94,7 @@ operator runs
 --reuse-cmdline && systemctl kexec` to switch to the local kernel
 without going through firmware. Every netboot-shipping nosi variant
 now bakes `kexec-tools` in; see nosi's [Custom kernel under netboot
-(kexec)](https://safl.github.io/nosi/kexec.html) for the full
+(kexec)](https://refenv.github.io/nosi/kexec.html) for the full
 workflow. Recovery from a bad kernel is a power-cycle back to
 pixie's kernel; nothing kexec's automatically, so a broken install
 never becomes a boot loop.
