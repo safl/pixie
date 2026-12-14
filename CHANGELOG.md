@@ -11,6 +11,12 @@ operator-facing summary.
 
 ## [Unreleased]
 
+### Added
+
+- **The catalog has `nosi ubuntu-2610-rocm`.** Ubuntu 26.10 with ROCm and
+  the RDMA userspace, with its netboot bundle, so it nbdboots like the
+  other headless images.
+
 ### Changed
 
 - **nosi images come from refenv.** The seeded catalog, the "Import full

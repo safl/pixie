@@ -66,6 +66,21 @@ arch = "x86_64"
 description = "Netboot bundle for ubuntu-2610-headless: vmlinuz + initrd so pixie can nbdboot it over NBD."
 
 [[images]]
+name = "nosi ubuntu-2610-rocm"
+src = "oras://ghcr.io/refenv/nosi/ubuntu-2610-rocm:latest"
+format = "img.gz"
+arch = "x86_64"
+description = "Ubuntu 26.10 (stonking) headless with ROCm 10 and the RDMA userspace (rdma-core with the ionic provider, perftest) from the Ubuntu archive."
+netboot_src = "oras://ghcr.io/refenv/nosi/ubuntu-2610-rocm-netboot:latest"
+
+[[images]]
+name = "nosi ubuntu-2610-rocm netboot bundle"
+src = "oras://ghcr.io/refenv/nosi/ubuntu-2610-rocm-netboot:latest"
+format = "tar.gz"
+arch = "x86_64"
+description = "Netboot bundle for ubuntu-2610-rocm: vmlinuz + initrd so pixie can nbdboot it over NBD."
+
+[[images]]
 name = "nosi fedora-44-headless"
 src = "oras://ghcr.io/refenv/nosi/fedora-44-headless:latest"
 format = "img.gz"
