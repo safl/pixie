@@ -61,6 +61,7 @@ def test_bundled_catalog_matches_the_supported_images() -> None:
         "nosi debian-13-headless",
         "nosi ubuntu-2604-headless",
         "nosi ubuntu-2610-headless",
+        "nosi ubuntu-2610-rocm",
         "nosi fedora-44-headless",
         # nbdboot-capable via the shared arch-headless netboot bundle.
         "nosi arch-headless",
@@ -78,11 +79,13 @@ def test_default_catalog_url_points_at_pixie_not_nosi() -> None:
 
 # ---------- seeding behaviour ----------------------------------------
 
+_BUNDLED_NAMES = {e.name for e in parse_catalog_toml(bundled_catalog_bytes())}
+
 
 def test_seed_populates_empty_catalog(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     app = _build_app(monkeypatch, tmp_path, seed="1")
     entries = app.state.catalog_store.list_entries()
-    assert len(entries) == 12
+    assert {e.name for e in entries} == _BUNDLED_NAMES
     assert app.state.settings_store.get(CATALOG_SEEDED_KEY) == "1"
 
 
@@ -96,7 +99,7 @@ def test_seed_disabled_leaves_catalog_empty(
 
 def test_seed_is_one_shot(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     app1 = _build_app(monkeypatch, tmp_path, seed="1")
-    assert len(app1.state.catalog_store.list_entries()) == 12
+    assert len(app1.state.catalog_store.list_entries()) == len(_BUNDLED_NAMES)
     # Operator curates the catalog down to nothing.
     for e in list(app1.state.catalog_store.list_entries()):
         app1.state.catalog_store.delete(e.name)
