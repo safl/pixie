@@ -461,11 +461,15 @@ class NbdServer:
         # while the stale connections drain via TCP keepalive on their
         # own schedule; qcow2's own image lock is what guarantees
         # write safety.
+        #
+        # ``--discard=unmap``: the default ``ignore`` acks a target's TRIM
+        # and drops it, so the overlay never shrinks.
         argv: list[str] = [
             "qemu-nbd",
             "--persistent",
             "--shared=0",
             "--format=qcow2",
+            "--discard=unmap",
             f"--bind={self.bind}",
             f"--port={port}",
             f"--export-name={name}",

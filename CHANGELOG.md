@@ -11,6 +11,20 @@ operator-facing summary.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Overlays shrink when a target trims.** The qemu-nbd serving each
+  persistent overlay ran with its default `--discard=ignore`, so a
+  target's fstrim on its NBD root was acknowledged and dropped. Overlays
+  only ever grew, until pixie's disk filled and the targets' roots went
+  read-only. Overlays are now served with `--discard=unmap`, and
+  discarded space is returned to pixie's disk in whole 64 KiB qcow2
+  clusters. Space that an overlay snapshot still references is freed
+  only when the snapshot is deleted. The fix takes effect once pixie
+  restarts. Space a target had trimmed before then is reclaimed by
+  `fstrim -v /` after the target's next reboot, since ext4 remembers
+  which block groups it has trimmed until it is remounted.
+
 ## [0.9.1] - 2026-12-14
 
 ### Added
