@@ -11,6 +11,8 @@ operator-facing summary.
 
 ## [Unreleased]
 
+## [0.9.2] - 2026-12-16
+
 ### Fixed
 
 - **Overlays shrink when a target trims.** The qemu-nbd serving each
