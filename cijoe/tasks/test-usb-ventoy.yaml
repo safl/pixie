@@ -110,7 +110,10 @@ steps:
   with:
     transport: usb_ventoy_guest
     commands:
-    - "systemctl poweroff -i || poweroff -f"
+    # Deferred so the SSH command returns before sshd goes down; an
+    # immediate poweroff can drop the session before the exit status
+    # arrives. ``wait_for_termination`` checks the guest powers off.
+    - "systemd-run --on-active=2 --timer-property=AccuracySec=100ms systemctl poweroff -i"
 
 - name: wait_for_termination
   uses: qemu.guest_wait_for_termination
