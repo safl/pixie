@@ -173,7 +173,8 @@ def normalise_mac(mac: str) -> str:
     if ":" not in raw and len(raw) == 12:
         raw = ":".join(raw[i : i + 2] for i in range(0, 12, 2))
     if not _MAC_RE.match(raw):
-        raise BadMac(f"invalid mac: {mac!r}")
+        # Capped: the message is shown in a flash, which a session cookie carries.
+        raise BadMac(f"invalid mac: {(mac or '')[:64]!r}")
     return raw
 
 
@@ -768,30 +769,34 @@ class MachinesStore:
                 (now_iso(), image_sha256, now_iso(), canon),
             )
 
-    def rearm_flash(self, mac: str) -> None:
+    def rearm_flash(self, mac: str) -> bool:
         """Clear the flash bookkeeping so a ``pixie-flash-once`` machine
         flashes again on its next PXE (Re-flash on next boot). No-op on a
-        missing row; leaves ``boot_mode`` untouched."""
+        missing row; leaves ``boot_mode`` untouched.
+        Returns False when no machine has ``mac``."""
         canon = normalise_mac(mac)
         with _DB_WRITE_LOCK, self._conn() as conn:
-            conn.execute(
+            cur = conn.execute(
                 "UPDATE machines SET flashed_at = '', flashed_image_sha256 = '', updated_at = ? "
                 "WHERE mac = ?",
                 (now_iso(), canon),
             )
+            return cur.rowcount == 1
 
-    def clear_inventory(self, mac: str) -> None:
+    def clear_inventory(self, mac: str) -> bool:
         """Drop the stored inventory for ``mac`` so the next PXE boot
         re-runs the pixie-inventory pass: the renderer serves the
         inventory live env again once ``inventory`` is empty (see
-        ``PxeRenderer.render``). No-op on a missing row."""
+        ``PxeRenderer.render``). No-op on a missing row.
+        Returns False when no machine has ``mac``."""
         canon = normalise_mac(mac)
         with _DB_WRITE_LOCK, self._conn() as conn:
-            conn.execute(
+            cur = conn.execute(
                 "UPDATE machines SET inventory_json = '', inventory_at = '', updated_at = ? "
                 "WHERE mac = ?",
                 (now_iso(), canon),
             )
+            return cur.rowcount == 1
 
     def set_inventory(self, mac: str, inventory: dict[str, Any]) -> Machine:
         """Store a fresh inventory blob against the machine row. Creates
