@@ -208,6 +208,21 @@ def list_catalog(request: Request) -> dict[str, Any]:
     return {"entries": entries}
 
 
+def _toml_str(value: str) -> str:
+    """``value`` as a TOML basic string: ``\\`` and ``"`` get a backslash
+    escape, U+0000-U+001F and U+007F are written as ``\\uXXXX``, which
+    TOML 1.0 parsers such as tomllib accept. Every field is operator input."""
+    out = []
+    for ch in value:
+        if ch in ('"', "\\"):
+            out.append("\\" + ch)
+        elif ch < " " or ch == "\x7f":
+            out.append(f"\\u{ord(ch):04x}")
+        else:
+            out.append(ch)
+    return '"' + "".join(out) + '"'
+
+
 @router.api_route("/catalog.toml", methods=["GET", "HEAD"], response_class=Response)
 def catalog_toml(request: Request) -> Response:
     """TOML projection of the current catalog for the ported pixie
@@ -233,20 +248,16 @@ def catalog_toml(request: Request) -> Response:
             # so surfacing them just clutters the picker.
             continue
         lines.append("[[images]]")
-        lines.append(f'name = "{e.name}"')
-        lines.append(f'src = "{e.src}"')
-        lines.append(f'format = "{e.format}"')
+        lines.append(f"name = {_toml_str(e.name)}")
+        lines.append(f"src = {_toml_str(e.src)}")
+        lines.append(f"format = {_toml_str(e.format)}")
         if e.arch:
-            lines.append(f'arch = "{e.arch}"')
+            lines.append(f"arch = {_toml_str(e.arch)}")
         if e.description:
-            # Description is operator-provided free text; escape " and
-            # \ so a curly-quote or backslash won't tank the TOML parse.
-            safe = e.description.replace("\\", "\\\\").replace('"', '\\"')
-            lines.append(f'description = "{safe}"')
+            lines.append(f"description = {_toml_str(e.description)}")
         if e.netboot_src:
-            lines.append(f'netboot_src = "{e.netboot_src}"')
-        if e.content_sha256:
-            lines.append(f'sha256 = "{e.content_sha256}"')
+            lines.append(f"netboot_src = {_toml_str(e.netboot_src)}")
+        lines.append(f"sha256 = {_toml_str(e.content_sha256)}")
         if e.size_bytes:
             lines.append(f"size_bytes = {e.size_bytes}")
         lines.append("")

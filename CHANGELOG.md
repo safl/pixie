@@ -13,6 +13,13 @@ operator-facing summary.
 
 ### Fixed
 
+- **`/catalog.toml` stays valid TOML for any entry.** The projection
+  that the live-env wizard loads escaped only `"` and `\` in a
+  description. A `"` in an entry's name, src or netboot URL, or a control
+  character such as a newline in any field, made the document
+  unparseable, and the interactive wizard then reported "catalog load
+  failed" and listed no catalog images. Every string is now escaped.
+
 - **Cancelling a verified flash reports a cancel.** Cancelling a
   streamed flash from a URL with a known sha256 (a raw or compressed
   `oras://` image, or a catalog entry with a declared digest; qcow2

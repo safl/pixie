@@ -286,3 +286,43 @@ def test_serve_404_when_content_not_yet_on_disk(client: TestClient) -> None:
     assert r.status_code == 404
     r = client.get("/artifacts/" + "a" * 64 + "/vmlinuz")
     assert r.status_code == 404
+
+
+def test_catalog_toml_escapes_every_string_field(client: TestClient, state_dir: Path) -> None:
+    """A quote, backslash or control character in any field must not
+    break the document: the live-env wizard parses it with tomllib and
+    lists no catalog images when the parse fails."""
+    import tomllib
+
+    from pixie import tui_catalog
+    from pixie.catalog._fetcher import stream_bytes_to_blob
+    from pixie.catalog._schema import CatalogEntry
+    from pixie.catalog._store import CatalogStore
+
+    store = CatalogStore(state_dir)
+    entry = CatalogEntry(
+        name='ubuntu "lts" \x1b[31m',
+        src="https://example.com/a\\b.img.gz",
+        format="img.gz",
+        arch='x86"64\x1b',
+        description="".join(map(chr, range(0x20))) + '\x7f \\ " \u00e9 \U0001f600',
+        netboot_src='https://example.com/"nb"\x1b.tar.gz',
+    )
+    store.upsert(entry)
+    stream_bytes_to_blob(b"ROOTFS", entry, store)
+    odd_format = CatalogEntry(name="odd", src="https://example.com/odd", format='raw"\x1b')
+    store.upsert(odd_format)
+    stream_bytes_to_blob(b"ODD", odd_format, store)
+
+    body = client.get("/catalog.toml").content
+    doc = tomllib.loads(body.decode("utf-8"))
+    assert doc["version"] == 1
+    image, odd = sorted(doc["images"], key=lambda i: i["name"] == "odd")
+    assert image["name"] == entry.name
+    assert image["src"] == entry.src
+    assert image["arch"] == entry.arch
+    assert image["description"] == entry.description
+    assert image["netboot_src"] == entry.netboot_src
+    assert odd["format"] == odd_format.format
+    names = {i.name for i in tui_catalog.load_bytes(body).entries}
+    assert names == {entry.name, "odd"}
