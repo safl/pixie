@@ -83,6 +83,12 @@ SENTINELS: list[Sentinel] = [
         "test_verify_digest_mismatch_raises",
     ),
     Sentinel(
+        "streamed digest missing after sha256sum no longer raises",
+        "    if observed is None:\n        raise FlashError(",
+        "    if False:\n        raise FlashError(",
+        "test_verify_streamed_digest_without_a_digest_raises",
+    ),
+    Sentinel(
         "declared-digest normalisation drops lower-casing",
         "sha = sha.strip().lower()",
         "sha = sha.strip()",

@@ -1359,8 +1359,9 @@ def _spawn_hash_tee(src: IO[bytes]) -> tuple[subprocess.Popen[bytes], subprocess
     return tee_proc, sha_proc
 
 
-def _read_observed_digest(sha_proc: subprocess.Popen[bytes]) -> str:
-    """Read the ``sha256:<hex>`` digest from a finished ``sha256sum``.
+def _read_observed_digest(sha_proc: subprocess.Popen[bytes]) -> str | None:
+    """Read the ``sha256:<hex>`` digest from a finished ``sha256sum``,
+    or None when it printed nothing (the cancel watchdog killed it).
 
     ``sha256sum`` emits ``<hex>  -`` once; its output is ~65 bytes so
     it fits the pipe buffer and never blocks the upstream pipeline.
@@ -1373,7 +1374,8 @@ def _read_observed_digest(sha_proc: subprocess.Popen[bytes]) -> str:
     assert sha_proc.stdout is not None
     out: bytes = sha_proc.stdout.read()
     sha_proc.stdout.close()
-    return "sha256:" + out.split()[0].decode()
+    fields = out.split()
+    return "sha256:" + fields[0].decode() if fields else None
 
 
 def _sha256_file(path: Path) -> str:
@@ -1387,6 +1389,19 @@ def _sha256_file(path: Path) -> str:
         ["sha256sum", str(path)], capture_output=True, text=True, check=True
     ).stdout
     return "sha256:" + out.split()[0]
+
+
+def _verify_streamed_digest(expected: str, observed: str | None, url: str) -> None:
+    """Verify the digest the streaming ``tee | sha256sum`` splice computed.
+
+    ``observed`` is None when ``sha256sum`` printed nothing. Callers reach
+    this only after the cancel and exit-status checks, so a missing
+    digest here is an error, not the no-op :func:`_verify_digest` makes
+    of a source that has no digest to compute.
+    """
+    if observed is None:
+        raise FlashError(f"sha256sum printed no digest hashing {url}")
+    _verify_digest(expected, observed, url)
 
 
 def _verify_digest(expected: str, observed: str | None, url: str) -> None:
@@ -1501,7 +1516,7 @@ def _flash_img_from_url(
     if dd_rc != 0:
         raise FlashError(f"dd exited {dd_rc} writing {url} -> {target}")
     if digest is not None:
-        _verify_digest(digest, observed, url)
+        _verify_streamed_digest(digest, observed, url)
 
 
 def _flash_compressed_from_url(
@@ -1636,7 +1651,7 @@ def _flash_compressed_from_url(
     if dd_rc != 0:
         raise FlashError(f"dd exited {dd_rc} writing {url} -> {target}")
     if digest is not None:
-        _verify_digest(digest, observed, url)
+        _verify_streamed_digest(digest, observed, url)
 
 
 def _flash_zst_from_url(
