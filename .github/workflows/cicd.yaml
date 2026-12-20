@@ -103,19 +103,17 @@ jobs:
           # documents what we got and fails loud if podman disappears
           # from the runner image later.
           podman --version
-      - name: Install flash-test tooling
+      - name: Install flash-test and deploy-test tooling
         # The loop-device flash tests drive real images through every
         # supported format. zstd/xz/bzip2 ship on the runner; qemu-img
-        # (qcow2 convert) does not, so install it -- without it the
-        # qcow2 flash paths silently skip and go uncovered.
+        # (qcow2 convert) and podman-compose (test_deploy.py) do not.
         run: |
           sudo apt-get update
-          sudo apt-get install -y qemu-utils
+          sudo apt-get install -y qemu-utils podman-compose
       - run: uv sync --all-extras --group dev
       # The integration suite's ``container`` fixture builds
       # ``pixie:integration-test`` on demand, but running the build
-      # explicitly here surfaces build failures as their own step
-      # rather than buried in a pytest skip.
+      # explicitly here surfaces build failures as their own step.
       - name: Build pixie container
         run: podman build -t pixie:integration-test -f Containerfile .
       # Coverage is tracked here too: the loop-device flash tests
@@ -124,8 +122,11 @@ jobs:
       # container-based tests, whose code runs in the container and can't
       # be instrumented. This is where flash.py (the low anchor in the
       # unit run) actually gets covered. GHA runners have passwordless
-      # sudo + losetup; the tests skip cleanly if a runner ever lacks them.
+      # sudo + losetup. PIXIE_INTEGRATION_STRICT turns every skip into a
+      # failure, so a tool missing from the runner fails the job.
       - name: Run integration tests
+        env:
+          PIXIE_INTEGRATION_STRICT: "1"
         run: >
           uv run pytest -v -m integration -o addopts=
           --cov=src/pixie --cov-report=term-missing --cov-report=xml

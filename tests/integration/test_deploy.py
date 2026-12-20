@@ -171,7 +171,7 @@ services:
             capture_output=True,
         )
     except subprocess.CalledProcessError as exc:
-        pytest.skip(
+        pytest.fail(
             f"podman-compose up failed (rc={exc.returncode}):\n"
             f"stdout: {exc.stdout}\nstderr: {exc.stderr}"
         )
