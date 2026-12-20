@@ -24,6 +24,7 @@ from collections.abc import AsyncIterator, Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from contextlib import suppress as contextlib_suppress
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -726,6 +727,56 @@ def _resolve_session_secret(state_dir: Path) -> str:
     return secret
 
 
+@dataclass(frozen=True)
+class _BlobUsers:
+    """What reads a catalog entry's bytes, for the catalog's delete-blob
+    action. ``machines`` and ``exports`` can be overridden with
+    ``force``; ``overlays`` and ``live_env`` cannot."""
+
+    machines: list[str]
+    exports: list[str]
+    overlays: list[str]
+    live_env: bool
+
+    @property
+    def warns(self) -> bool:
+        return bool(self.machines or self.exports)
+
+    @property
+    def blocks_delete(self) -> bool:
+        return bool(self.overlays or self.live_env)
+
+
+def _blob_users(state: Any, entry: Any) -> _BlobUsers:
+    """Uses of ``entry``'s bytes. A netboot bundle's kernel and initrd
+    boot every disk image whose ``netboot_src`` is the ``src`` of a
+    bundle entry with the same bytes, so a bundle also takes those disk
+    images' machines, overlays and live-env selection. Exports serve a
+    disk image's own bytes and count only for the entry's own sha."""
+    sha = entry.content_sha256
+    if not sha:
+        return _BlobUsers([], [], [], False)
+    shas = {sha}
+    if not entry.is_bindable():
+        entries = state.catalog_store.list_entries()
+        bundle_srcs = {
+            e.src for e in entries if e.content_sha256 == sha and not e.is_bindable() and e.src
+        }
+        shas |= {
+            e.content_sha256 for e in entries if e.netboot_src in bundle_srcs and e.content_sha256
+        }
+    return _BlobUsers(
+        machines=[m.mac for m in state.machines_store.list() if m.image_content_sha256 in shas],
+        exports=[
+            e.name
+            for e in state.exports_store.list()
+            if e.content_sha256 == sha and state.nbd_server.port_for(e.name) is not None
+        ],
+        overlays=[o.alias for o in state.overlays_store.list_all() if o.image_sha in shas],
+        live_env=state.settings_store.resolve_live_env_image_sha() in shas,
+    )
+
+
 def create_app() -> FastAPI:
     """Build the FastAPI app. Factory shape so tests can construct a
     fresh app per fixture without global state."""
@@ -1153,18 +1204,7 @@ def create_app() -> FastAPI:
                     else None
                 ),
                 "breaks_nbdboot_for": [e.name for e in backward] if not entry.bindable else [],
-                "blob_using_machines": [
-                    m.mac
-                    for m in request.app.state.machines_store.list()
-                    if entry.content_sha256 and m.image_content_sha256 == entry.content_sha256
-                ],
-                "blob_running_exports": [
-                    e.name
-                    for e in request.app.state.exports_store.list()
-                    if entry.content_sha256
-                    and e.content_sha256 == entry.content_sha256
-                    and e.status == "running"
-                ],
+                "blob_users": _blob_users(request.app.state, entry),
                 "authed": True,
                 "page": "catalog",
             },
@@ -1904,10 +1944,10 @@ def create_app() -> FastAPI:
         _auth: None = Depends(_require_ui_auth),
     ) -> RedirectResponse:
         """GC an image: delete its on-disk bytes (the whole ``blobs/<sha>/``
-        dir -- raw disk AND the ``rootfs.raw`` the per-entry delete leaks)
+        dir -- raw disk AND ``rootfs.raw``)
         and clear the sha off every catalog entry that resolved to it.
         Refuses while anything still depends on it (machines / running
-        export / overlays); the usage count IS the refcount. Orphan blobs
+        export / overlays / the live-env selection); the usage count IS the refcount. Orphan blobs
         (no catalog entry) delete straight through."""
         import shutil
 
@@ -2649,69 +2689,58 @@ def create_app() -> FastAPI:
         force: str = Form(""),
         _auth: None = Depends(_require_ui_auth),
     ) -> RedirectResponse:
-        """Delete the on-disk BYTES for an entry (blob file + artifact
-        dir if any) while keeping the catalog row. The row's
-        content_sha256 + size + fetched_at are cleared so Fetch runs
-        the full pipeline again next time.
+        """Delete the on-disk bytes behind an entry (the whole
+        ``blobs/<sha>/`` dir and the artifact dir) while keeping the
+        catalog row. Every entry with the same content sha is marked
+        unfetched, since the bytes are shared, so Fetch runs the full
+        pipeline again next time.
 
-        Relation-aware: if any machine has ``image_content_sha256 ==
-        entry.content_sha256`` (i.e. is bound to nbdboot for this
-        entry) OR a running NBD export serves the blob, bounce to
-        the entry's detail page with ``warn_delete_blob=1`` so the
-        operator can either point the machine at a different image
-        or explicitly confirm the delete via a hidden ``force=1``
-        input on that warning banner."""
+        Uses of the sha are checked first (``_blob_users``). A bound
+        machine or a running export bounces to the entry's detail page
+        with ``warn_delete_blob=1``, whose banner can resubmit with
+        ``force=1``. An overlay over the image or the live-env selection
+        bounces there even with ``force``: the overlay's qcow2 and the
+        live-env boot modes read the bytes, so those have to be removed
+        or re-pointed first. For a netboot bundle the uses are those of
+        the disk images it boots."""
         import shutil
 
-        store = request.app.state.catalog_store
+        state = request.app.state
+        store = state.catalog_store
         entry = store.get_entry(name)
         if entry is None or not entry.content_sha256:
             return RedirectResponse(url="/ui/catalog", status_code=status.HTTP_303_SEE_OTHER)
         sha = entry.content_sha256
-        if not force:
-            using_machines = [
-                m.mac
-                for m in request.app.state.machines_store.list()
-                if m.image_content_sha256 == sha
-            ]
-            running_exports = [
-                e.name
-                for e in request.app.state.exports_store.list()
-                if e.content_sha256 == sha and e.status == "running"
-            ]
-            if using_machines or running_exports:
-                return RedirectResponse(
-                    url=f"/ui/catalog/{name}?warn_delete_blob=1",
-                    status_code=status.HTTP_303_SEE_OTHER,
-                )
-        # Force path (or unused blob): stop any nbdkit process serving
-        # the blob first so the file handle drops, then remove bytes.
-        for exp in request.app.state.exports_store.list():
+        users = _blob_users(state, entry)
+        if users.blocks_delete or (users.warns and not force):
+            return RedirectResponse(
+                url=f"/ui/catalog/{name}?warn_delete_blob=1",
+                status_code=status.HTTP_303_SEE_OTHER,
+            )
+        # Stop any nbdkit process serving the blob first so the file
+        # handle drops, then remove the bytes.
+        for exp in state.exports_store.list():
             if exp.content_sha256 == sha:
-                request.app.state.nbd_server.terminate(exp.name)
-                request.app.state.exports_store.delete(exp.name)
-        blob = store.blob_path(sha)
+                state.nbd_server.terminate(exp.name)
+                state.exports_store.delete(exp.name)
         with contextlib_suppress(FileNotFoundError, OSError):
-            blob.unlink()
-            # Best-effort remove the enclosing ``<sha>/`` dir when
-            # empty. Content-addressed storage means other entries
-            # could share the same sha; the rmdir call only succeeds
-            # when we're the last reference.
-            with contextlib_suppress(OSError):
-                blob.parent.rmdir()
-        artifact_dir = store.artifact_dir(sha)
+            shutil.rmtree(store.blob_path(sha).parent)
         with contextlib_suppress(FileNotFoundError, OSError):
-            shutil.rmtree(artifact_dir)
-        store.mark_unfetched(name)
-        request.app.state.fetch_states.pop(name, None)
-        log = getattr(request.app.state, "events_log", None)
+            shutil.rmtree(store.artifact_dir(sha))
+        cleared = 0
+        for e in store.list_entries():
+            if e.content_sha256 == sha:
+                store.mark_unfetched(e.name)
+                state.fetch_states.pop(e.name, None)
+                cleared += 1
+        log = getattr(state, "events_log", None)
         if log is not None:
             log.emit(
                 CATALOG_BLOB_DELETED,
                 subject_kind="entry",
                 subject_id=name,
                 summary=f"blob deleted for {name} (sha {sha[:12]})",
-                details={"sha": sha, "forced": bool(force)},
+                details={"sha": sha, "forced": bool(force), "entries_cleared": cleared},
             )
         return RedirectResponse(url=f"/ui/catalog/{name}", status_code=status.HTTP_303_SEE_OTHER)
 

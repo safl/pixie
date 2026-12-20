@@ -11,6 +11,20 @@ operator-facing summary.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Deleting a catalog entry's blob no longer breaks overlays or the
+  live env.** The catalog's "Delete blob" action checked only bound
+  machines and running exports, so it deleted the base image of a
+  persistent overlay or the selected live-env image without a warning,
+  and for a netboot bundle those checks could never match. The action
+  now refuses while an overlay is layered over the image or the image is
+  the live-env selection, and the warning names them; for a netboot
+  bundle the same applies to every disk image the bundle boots. The
+  action also removes the whole content directory, including the
+  `rootfs.raw` it used to leave behind, and marks every catalog entry
+  that shares the bytes as unfetched, not only the entry it was run on.
+
 ## [0.9.2] - 2026-12-16
 
 ### Fixed

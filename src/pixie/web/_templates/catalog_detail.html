@@ -21,21 +21,21 @@
             The current blob for <code>{{ entry.name }}</code>
             (sha <code>{{ entry.content_sha256[:12] }}</code>) is
             referenced by:
-            {% if blob_using_machines %}
+            {% if blob_users.machines %}
             <div class="mt-1">
                 <span class="text-muted">Machines bound to this image:</span>
                 <ul class="mb-0">
-                    {% for mac in blob_using_machines %}
+                    {% for mac in blob_users.machines %}
                     <li><a href="/ui/machines/{{ mac }}"><code>{{ mac }}</code></a></li>
                     {% endfor %}
                 </ul>
             </div>
             {% endif %}
-            {% if blob_running_exports %}
+            {% if blob_users.exports %}
             <div class="mt-1">
                 <span class="text-muted">Running NBD exports:</span>
                 <ul class="mb-0">
-                    {% for name in blob_running_exports %}
+                    {% for name in blob_users.exports %}
                     <li><code>{{ name }}</code></li>
                     {% endfor %}
                 </ul>
@@ -71,34 +71,66 @@
             The bytes for <code>{{ entry.name }}</code>
             (sha <code>{{ entry.content_sha256[:12] }}</code>)
             are referenced by:
-            {% if blob_using_machines %}
+            {% if blob_users.machines %}
             <div class="mt-1">
-                <span class="text-muted">Machines bound to this image:</span>
+                <span class="text-muted">{% if entry.bindable %}Machines bound to this image:{% else %}Machines bound to a disk image this bundle boots:{% endif %}</span>
                 <ul class="mb-0">
-                    {% for mac in blob_using_machines %}
+                    {% for mac in blob_users.machines %}
                     <li><a href="/ui/machines/{{ mac }}"><code>{{ mac }}</code></a></li>
                     {% endfor %}
                 </ul>
             </div>
             {% endif %}
-            {% if blob_running_exports %}
+            {% if blob_users.exports %}
             <div class="mt-1">
                 <span class="text-muted">Running NBD exports:</span>
                 <ul class="mb-0">
-                    {% for name in blob_running_exports %}
+                    {% for name in blob_users.exports %}
                     <li><code>{{ name }}</code></li>
                     {% endfor %}
                 </ul>
             </div>
             {% endif %}
-            <div class="mt-2">
-                Change those machines' bindings on the
-                <a href="/ui/machines">Machines</a> page (or bind them to a
-                different image) before deleting the blob, or click
-                "Delete blob anyway" -- pixie will stop the running exports
-                and drop the file.
+            {% if blob_users.overlays %}
+            <div class="mt-1">
+                <span class="text-muted">{% if entry.bindable %}Overlays over this image:{% else %}Overlays over a disk image this bundle boots:{% endif %}</span>
+                <ul class="mb-0">
+                    {% for alias in blob_users.overlays %}
+                    <li><code>{{ alias }}</code></li>
+                    {% endfor %}
+                </ul>
             </div>
+            {% endif %}
+            {% if blob_users.live_env %}
+            <div class="mt-1">
+                The selected live-env image boots from these bytes
+                (<a href="/ui/live-env">Live env</a>).
+            </div>
+            {% endif %}
+            {% if blob_users.blocks_delete %}
+            <div class="mt-2">
+                The blob cannot be deleted while
+                {% if blob_users.overlays %}an overlay{% endif %}
+                {% if blob_users.overlays and blob_users.live_env %}or{% endif %}
+                {% if blob_users.live_env %}the live env{% endif %}
+                uses it.
+                {% if blob_users.overlays %}Delete the overlays on the
+                <a href="/ui/overlays">Overlays</a> page first.{% endif %}
+                {% if blob_users.live_env %}Select a different live-env image
+                first.{% endif %}
+            </div>
+            {% else %}
+            <div class="mt-2">
+                {% if blob_users.machines %}Change those machines' bindings on the
+                <a href="/ui/machines">Machines</a> page (or bind them to a
+                different image) before deleting the blob, or click{% else %}Click{% endif %}
+                "Delete blob anyway" to
+                {% if blob_users.exports %}stop the running exports and{% endif %}
+                delete the bytes.
+            </div>
+            {% endif %}
         </div>
+        {% if not blob_users.blocks_delete %}
         <form method="post" action="/ui/catalog/delete-blob" class="mt-2 d-inline">
             <input type="hidden" name="name" value="{{ entry.name }}">
             <input type="hidden" name="force" value="1">
@@ -106,6 +138,7 @@
                 <i class="bi bi-eraser me-1"></i>Delete blob anyway
             </button>
         </form>
+        {% endif %}
         <a href="/ui/catalog/{{ entry.name }}"
            class="btn btn-sm btn-outline-secondary ms-1">Cancel</a>
     </div>
@@ -236,8 +269,8 @@
             </button>
         </form>
         <form method="post" action="/ui/catalog/delete-blob" class="d-inline"
-              title="{% if already_fetched %}delete the on-disk bytes for this entry; the row stays so a Fetch re-runs the pipeline{% else %}no blob on disk yet{% endif %}"
-              onsubmit="return confirm('Delete the on-disk blob for {{ entry.name }}? The catalog row stays; a Fetch re-runs the pipeline.');">
+              title="{% if already_fetched %}delete the on-disk bytes for this entry and every entry with the same bytes; the rows stay so a Fetch re-runs the pipeline{% else %}no blob on disk yet{% endif %}"
+              onsubmit="return confirm('Delete the on-disk blob for {{ entry.name }}? Entries with the same bytes also become unfetched. The catalog rows stay; a Fetch re-runs the pipeline.');">
             <input type="hidden" name="name" value="{{ entry.name }}">
             <button type="submit" class="btn btn-sm btn-outline-warning"
                     {% if not already_fetched %}disabled{% endif %}>

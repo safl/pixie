@@ -60,10 +60,12 @@ badge for a millisecond. ``details.content_sha256`` names the
 still-current bytes."""
 
 CATALOG_BLOB_DELETED = "catalog.blob.deleted"
-"""On-disk bytes for an entry dropped via POST /ui/catalog/delete-blob.
-Row stays with content_sha256 cleared so a subsequent Fetch re-runs
-the pipeline. ``details.forced`` is True when the operator confirmed
-through the in-use warning banner."""
+"""On-disk bytes for a content sha dropped via POST
+/ui/catalog/delete-blob or the Images page's delete. Every entry with
+that sha keeps its row with content_sha256 cleared, so a subsequent
+Fetch re-runs the pipeline; ``details.entries_cleared`` counts them.
+From the catalog, ``details.forced`` is True when the operator
+confirmed through the in-use warning banner."""
 
 CATALOG_IMPORT_OK = "catalog.import.ok"
 """POST /ui/catalog/import fetched a catalog.toml and upserted every
