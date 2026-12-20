@@ -13,6 +13,16 @@ operator-facing summary.
 
 ### Fixed
 
+- **A failed decompression no longer leaves files behind.** Fetching
+  an `img.gz`, `img.xz` or `img.zst` catalog entry decompresses it into
+  a `decompress-*.raw` file under the state directory's `tmp/`. When
+  `zstd` was missing or exited non-zero, that file stayed on disk, empty
+  or holding the bytes written so far. A corrupt deflate stream in an
+  `img.gz`, or a failure to create the file, ended the fetch with an
+  "internal:" error; both now report "decompress <format> failed", and
+  the corrupt stream no longer leaves the file behind. Every compressed
+  fetch also leaked one open file descriptor, successful or not.
+
 - **An NBD export whose server process died is no longer shown as
   serving.** When an nbdkit or qemu-nbd process exited on its own, the
   Images and Overlays pages kept showing its port until the export was

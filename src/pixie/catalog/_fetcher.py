@@ -29,10 +29,11 @@ import subprocess
 import tarfile
 import tempfile
 import time
+import zlib
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import IO, Any
 
 from pixie import oras
 from pixie._partition import (
@@ -497,46 +498,55 @@ def _decompress_to_tmpfile(src: Path, fmt: str, tmp_dir: Path) -> tuple[Path, st
     :class:`FetchError` with an operator-actionable message when the
     input is corrupt or the decoder is missing.
     """
-    tmp_dir.mkdir(parents=True, exist_ok=True)
-    tmp_path = Path(tempfile.mkstemp(prefix="decompress-", suffix=".raw", dir=tmp_dir)[1])
+    try:
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix="decompress-", suffix=".raw", dir=tmp_dir)
+    except OSError as exc:
+        raise FetchError(f"decompress {fmt} failed: {exc}") from exc
+    tmp_path = Path(tmp_name)
     hasher = hashlib.sha256()
     size = 0
+
+    def copy(read: Callable[[int], bytes], dst_fh: IO[bytes]) -> None:
+        nonlocal size
+        while chunk := read(CHUNK):
+            dst_fh.write(chunk)
+            hasher.update(chunk)
+            size += len(chunk)
+
     try:
-        if fmt == "img.gz":
-            with gzip.open(src, "rb") as src_fh, open(tmp_path, "wb") as dst_fh:
-                while chunk := src_fh.read(CHUNK):
-                    dst_fh.write(chunk)
-                    hasher.update(chunk)
-                    size += len(chunk)
-        elif fmt == "img.xz":
-            with lzma.open(src, "rb") as src_fh, open(tmp_path, "wb") as dst_fh:
-                while chunk := src_fh.read(CHUNK):
-                    dst_fh.write(chunk)
-                    hasher.update(chunk)
-                    size += len(chunk)
-        elif fmt == "img.zst":
-            if shutil.which("zstd") is None:
-                raise FetchError(
-                    "img.zst decompression needs the 'zstd' binary on PATH; install zstd"
-                )
-            with open(tmp_path, "wb") as dst_fh:
-                proc = subprocess.Popen(
+        with open(fd, "wb") as dst_fh:
+            if fmt == "img.gz":
+                with gzip.open(src, "rb") as gz_fh:
+                    copy(gz_fh.read, dst_fh)
+            elif fmt == "img.xz":
+                with lzma.open(src, "rb") as xz_fh:
+                    copy(xz_fh.read, dst_fh)
+            elif fmt == "img.zst":
+                if shutil.which("zstd") is None:
+                    raise FetchError(
+                        "img.zst decompression needs the 'zstd' binary on PATH; install zstd"
+                    )
+                with subprocess.Popen(
                     ["zstd", "-d", "--stdout", "--quiet", str(src)],
                     stdout=subprocess.PIPE,
-                )
-                assert proc.stdout is not None
-                while chunk := proc.stdout.read(CHUNK):
-                    dst_fh.write(chunk)
-                    hasher.update(chunk)
-                    size += len(chunk)
-                rc = proc.wait()
+                ) as proc:
+                    assert proc.stdout is not None
+                    try:
+                        copy(proc.stdout.read, dst_fh)
+                    except BaseException:
+                        proc.kill()
+                        raise
+                    rc = proc.wait()
                 if rc != 0:
                     raise FetchError(f"zstd -d exited {rc} on {src}")
-        else:
-            raise FetchError(f"unsupported compressed img format: {fmt!r}")
-    except (OSError, EOFError, lzma.LZMAError, gzip.BadGzipFile) as exc:
+            else:
+                raise FetchError(f"unsupported compressed img format: {fmt!r}")
+    except BaseException as exc:
         tmp_path.unlink(missing_ok=True)
-        raise FetchError(f"decompress {fmt} failed: {exc}") from exc
+        if isinstance(exc, (OSError, EOFError, zlib.error, lzma.LZMAError, gzip.BadGzipFile)):
+            raise FetchError(f"decompress {fmt} failed: {exc}") from exc
+        raise
     return tmp_path, hasher.hexdigest(), size
 
 
