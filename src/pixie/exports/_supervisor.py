@@ -356,7 +356,12 @@ class NbdServer:
             return proc is not None and proc.poll() is None
 
     def port_for(self, name: str) -> int | None:
+        """The port ``name`` is served on, or None when its process is not
+        running, including after it exited on its own."""
         with self._lock:
+            proc = self._procs.get(name)
+            if proc is None or proc.poll() is not None:
+                return None
             return self._ports.get(name)
 
     def running_exports(self) -> dict[str, int]:
