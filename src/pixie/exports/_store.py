@@ -242,6 +242,21 @@ class ExportsStore:
                 (nbd_port, status, error, now_iso(), name),
             )
 
+    def mark_exited(self, name: str, error: str) -> bool:
+        """Move a ``running`` row to ``error`` with no port. Returns True
+        iff this call changed the row, so of several concurrent callers
+        that saw the process gone, exactly one records the exit."""
+        with _DB_WRITE_LOCK, self._conn() as conn:
+            cur = conn.execute(
+                """
+                UPDATE exports
+                SET nbd_port = 0, status = 'error', error = ?, updated_at = ?
+                WHERE name = ? AND status = 'running'
+                """,
+                (error, now_iso(), name),
+            )
+            return cur.rowcount == 1
+
 
 def _row_to_export(row: sqlite3.Row) -> Export:
     return Export(

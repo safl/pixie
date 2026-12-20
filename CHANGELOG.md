@@ -13,6 +13,17 @@ operator-facing summary.
 
 ### Fixed
 
+- **An NBD export whose server process died is no longer shown as
+  serving.** When an nbdkit or qemu-nbd process exited on its own, the
+  Images and Overlays pages kept showing its port until the export was
+  next spawned or pixie restarted, and the dead export still counted as
+  a use of its image for "Delete blob" and the Images page's delete.
+  Those pages now drop the port, and the delete actions no longer count
+  the dead export. An nbdkit export's row moves to `error` and
+  `export.nbdkit.exited` is recorded once, the next time the exports are
+  listed or the dashboard or a catalog entry page is loaded; a dead
+  qemu-nbd overlay records no event.
+
 - **`/catalog.toml` stays valid TOML for any entry.** The projection
   that the live-env wizard loads escaped only `"` and `\` in a
   description. A `"` in an entry's name, src or netboot URL, or a control

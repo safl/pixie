@@ -90,11 +90,11 @@ def _refresh_row(
         # /exports over time. The row's own status still moves to
         # ``error`` so the /ui/catalog table renders it.
         previous_port = export.nbd_port
-        exports.update_runtime(export.name, nbd_port=0, status="error", error="nbdkit exited")
+        changed = exports.mark_exited(export.name, "nbdkit exited")
         export.nbd_port = 0
         export.status = "error"
         export.error = "nbdkit exited"
-        if events_log is not None:
+        if changed and events_log is not None:
             events_log.emit(
                 EXPORT_NBDKIT_EXITED,
                 subject_kind="export",
