@@ -728,3 +728,28 @@ def test_curl_args_for_oras_injects_bearer_and_returns_digest(monkeypatch) -> No
     assert argv[-1].endswith("/blobs/sha256:" + "a" * 64)
     assert size == 1234
     assert digest == "sha256:" + "a" * 64
+
+
+def test_read_observed_digest_parses_sha256sum_output() -> None:
+    proc = subprocess.Popen(["printf", "abc123  -\n"], stdout=subprocess.PIPE)
+    assert flash._read_observed_digest(proc) == "sha256:abc123"
+    proc.wait()
+
+
+def test_read_observed_digest_none_when_sha256sum_printed_nothing() -> None:
+    """The cancel watchdog kills sha256sum before it prints; the caller
+    then reports FlashCancelled rather than an IndexError."""
+    proc = subprocess.Popen(["true"], stdout=subprocess.PIPE)
+    assert flash._read_observed_digest(proc) is None
+    proc.wait()
+
+
+def test_verify_streamed_digest_without_a_digest_raises() -> None:
+    with pytest.raises(flash.FlashError, match="printed no digest"):
+        flash._verify_streamed_digest("sha256:x", None, "http://u")
+
+
+def test_verify_streamed_digest_mismatch_raises() -> None:
+    with pytest.raises(FlashIntegrityError):
+        flash._verify_streamed_digest("sha256:aaa", "sha256:bbb", "http://u")
+    flash._verify_streamed_digest("sha256:aaa", "sha256:aaa", "http://u")  # no raise

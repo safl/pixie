@@ -13,6 +13,14 @@ operator-facing summary.
 
 ### Fixed
 
+- **Cancelling a verified flash reports a cancel.** Cancelling a
+  streamed flash from a URL with a known sha256 (a raw or compressed
+  `oras://` image, or a catalog entry with a declared digest; qcow2
+  images were not affected) showed "Flash FAILED." with an
+  `IndexError` instead of "Flash cancelled.", because the cancel stopped
+  `sha256sum` before it printed a digest. The cancel is now reported as
+  a cancel.
+
 - **A slow pixie server no longer fails a written disk.** After a
   successful flash, the live env posts "done" to pixie. When pixie
   accepted the connection but did not answer within 10 s, the live env

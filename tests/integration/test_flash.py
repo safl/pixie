@@ -31,6 +31,7 @@ separately by the ``test-pxe-flash*`` and ``verify-usbboot`` CI chains.
 
 from __future__ import annotations
 
+import contextlib
 import gzip
 import hashlib
 import http.server
@@ -284,9 +285,9 @@ class _SlowHandler(http.server.BaseHTTPRequestHandler):
         pass
 
 
-@pytest.fixture
-def slow_http_base(raw_bytes: bytes) -> Iterator[str]:
-    handler = type("_BoundSlowHandler", (_SlowHandler,), {"payload": raw_bytes})
+@contextlib.contextmanager
+def _slow_http_base(payload: bytes) -> Iterator[str]:
+    handler = type("_BoundSlowHandler", (_SlowHandler,), {"payload": payload})
     srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     try:
@@ -296,11 +297,20 @@ def slow_http_base(raw_bytes: bytes) -> Iterator[str]:
 
 
 @requires_loop
-def test_flash_url_cancel_raises_cancelled(loop_target: Path, slow_http_base: str) -> None:
-    img = flash.probe_image_url(f"{slow_http_base}/src.img")
-    plan = flash.make_plan(img, flash.probe_target(loop_target))
-    with pytest.raises(flash.FlashCancelled):
-        flash.execute_plan(plan, cancel=lambda: True)
+@pytest.mark.parametrize("name", ["src.img", "src.img.gz"])
+@pytest.mark.parametrize("with_digest", [False, True], ids=["no-digest", "digest"])
+def test_flash_url_cancel_raises_cancelled(
+    loop_target: Path, raw_bytes: bytes, name: str, with_digest: bool
+) -> None:
+    """With a digest, the cancel also kills sha256sum before it prints,
+    which must still surface as FlashCancelled."""
+    payload = gzip.compress(raw_bytes) if name.endswith(".gz") else raw_bytes
+    sha = hashlib.sha256(payload).hexdigest() if with_digest else None
+    with _slow_http_base(payload) as base:
+        img = flash.probe_image_url(f"{base}/{name}", expected_sha=sha)
+        plan = flash.make_plan(img, flash.probe_target(loop_target))
+        with pytest.raises(flash.FlashCancelled):
+            flash.execute_plan(plan, cancel=lambda: True)
 
 
 @requires_loop
