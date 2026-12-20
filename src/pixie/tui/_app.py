@@ -54,11 +54,13 @@ textual so a live env can skip that dependency.
 from __future__ import annotations
 
 import contextlib
+import http.client
 import json as _json
 import os
 import subprocess
 import sys
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -241,6 +243,12 @@ def load_catalog_from_source(source: str, *, timeout: float = 30.0) -> list[_Tui
     ]
 
 
+POST_STATUS_ERRORS = (OSError, http.client.HTTPException, ValueError)
+
+# Pause before the one retry of a failed "done" POST.
+_DONE_POST_RETRY_DELAY = 2.0
+
+
 def post_pxe_status(
     pxe_done_base: str, mac: str, status: str, reason: str = "", *, timeout: float = 10.0
 ) -> None:
@@ -250,9 +258,12 @@ def post_pxe_status(
     ``status`` is ``"done"`` or ``"failed"``; ``reason`` (optional, capped)
     rides only with a failure so the pixie can show it on the machine's
     timeline instead of the box sitting at "awaiting flash" forever. Silent
-    on success; raises ``urllib.error.URLError`` on transport failure (callers
-    decide whether to surface, the failure paths wrap in
-    ``contextlib.suppress``).
+    on success. Raises one of ``POST_STATUS_ERRORS``: ``OSError``
+    (``URLError`` when the connection fails, its subclass ``HTTPError``
+    when the server replies with an error status, ``TimeoutError`` when
+    the server does not answer within ``timeout``),
+    ``http.client.HTTPException`` on a malformed response or URL, and
+    ``ValueError`` on a malformed server URL.
     """
     base = pxe_done_base.rstrip("/")
     payload: dict[str, str] = {"status": status}
@@ -827,7 +838,7 @@ class PixieTui:
         """
         if not (self._state.pxe_done_base and self._state.mac):
             return
-        with contextlib.suppress(urllib.error.URLError, OSError, TimeoutError):
+        with contextlib.suppress(*POST_STATUS_ERRORS):
             post_pxe_status(self._state.pxe_done_base, self._state.mac, "failed", reason)
 
     def _run_auto(self) -> int:
@@ -970,11 +981,6 @@ class PixieTui:
         if not self._state.post_flash:
             self._post_auto_failure("flash did not complete (write or verify failed)")
             return 5
-
-        # Best-effort completion signal (pixie's per-MAC timeline).
-        if self._state.pxe_done_base and self._state.mac:
-            with contextlib.suppress(urllib.error.URLError, OSError, TimeoutError):
-                post_pxe_status(self._state.pxe_done_base, self._state.mac, "done")
 
         # Stable serial-console marker for the PXE chain test
         # (cijoe/configs/test-pxe.toml chain_markers). Rich Panels
@@ -2073,18 +2079,36 @@ class PixieTui:
         after a successful flash so the pixie server records the flash
         (``flashed_at`` + the image sha); for pixie-flash-once the
         renderer then serves an exit plan on the next PXE without
-        changing boot_mode. Failure is logged via the soft banner; does
-        NOT block the post-flash transition (lesson from v0.20.1).
+        changing boot_mode. ``_screen_flash_running`` is the only
+        caller, for interactive and auto-flash runs alike.
+
+        A failed POST is retried once, since a pixie-flash-once machine
+        whose "done" is lost flashes again on its next PXE boot. A failure
+        is printed and does not block the post-flash transition.
         """
         if self._state.pxe_done_base is None or self._state.mac is None:
             return
+        base, mac = self._state.pxe_done_base, self._state.mac
         try:
-            post_pxe_status(self._state.pxe_done_base, self._state.mac, "done")
-        except urllib.error.URLError as exc:
+            post_pxe_status(base, mac, "done")
+            return
+        except ValueError as exc:  # malformed server URL; a retry cannot help
+            err: Exception = exc
+        except POST_STATUS_ERRORS as exc:
             self._console.print(
                 f"[{_DANGER}]post-flash signal failed:[/] {exc} "
-                f"[{_MUTED}](flash succeeded; pixie didn't update)[/]"
+                f"[{_MUTED}](retrying in {_DONE_POST_RETRY_DELAY:g} s)[/]"
             )
+            time.sleep(_DONE_POST_RETRY_DELAY)
+            try:
+                post_pxe_status(base, mac, "done")
+                return
+            except POST_STATUS_ERRORS as exc:
+                err = exc
+        self._console.print(
+            f"[{_DANGER}]post-flash signal failed:[/] {err} "
+            f"[{_MUTED}](flash succeeded; pixie didn't update)[/]"
+        )
 
     def _post_inventory_sync(self) -> None:
         """Post the disk inventory and block until it completes (or

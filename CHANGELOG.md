@@ -13,6 +13,17 @@ operator-facing summary.
 
 ### Fixed
 
+- **A slow pixie server no longer fails a written disk.** After a
+  successful flash, the live env posts "done" to pixie. When pixie
+  accepted the connection but did not answer within 10 s, the live env
+  raised the timeout instead of printing it, so an auto-flash that had
+  written the disk ended without reaching the reboot. The live env now
+  retries the post once, prints a second failure and continues. A
+  `pixie-flash-once` machine whose "done" never reaches pixie flashes
+  again on its next PXE boot. An auto-flash also posted "done" twice,
+  which recorded every flash twice on the machine's timeline; it now
+  posts once unless the first post fails.
+
 - **Deleting a catalog entry's blob no longer breaks overlays or the
   live env.** The catalog's "Delete blob" action checked only bound
   machines and running exports, so it deleted the base image of a
