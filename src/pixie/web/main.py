@@ -2069,8 +2069,16 @@ def create_app() -> FastAPI:
         again once the stored inventory is empty (a machine with
         inventory otherwise gets an exit plan)."""
         from pixie.events._kinds import MACHINE_INVENTORY_CLEARED
+        from pixie.machines._store import BadMac, normalise_mac
 
-        request.app.state.machines_store.clear_inventory(mac)
+        try:
+            mac = normalise_mac(mac)
+        except BadMac as exc:
+            set_flash(request, f"Re-inventory rejected: {exc}", "danger")
+            return RedirectResponse(url="/ui/machines", status_code=status.HTTP_303_SEE_OTHER)
+        if not request.app.state.machines_store.clear_inventory(mac):
+            set_flash(request, f"No machine {mac}; nothing to re-inventory.", "danger")
+            return RedirectResponse(url="/ui/machines", status_code=status.HTTP_303_SEE_OTHER)
         events = getattr(request.app.state, "events_log", None)
         if events is not None:
             with contextlib_suppress(Exception):
@@ -2099,8 +2107,16 @@ def create_app() -> FastAPI:
         only while the machine is on pixie-flash-once and has already
         flashed; a no-op otherwise."""
         from pixie.events._kinds import MACHINE_FLASH_REARMED
+        from pixie.machines._store import BadMac, normalise_mac
 
-        request.app.state.machines_store.rearm_flash(mac)
+        try:
+            mac = normalise_mac(mac)
+        except BadMac as exc:
+            set_flash(request, f"Re-flash rejected: {exc}", "danger")
+            return RedirectResponse(url="/ui/machines", status_code=status.HTTP_303_SEE_OTHER)
+        if not request.app.state.machines_store.rearm_flash(mac):
+            set_flash(request, f"No machine {mac}; nothing to re-flash.", "danger")
+            return RedirectResponse(url="/ui/machines", status_code=status.HTTP_303_SEE_OTHER)
         events = getattr(request.app.state, "events_log", None)
         if events is not None:
             with contextlib_suppress(Exception):

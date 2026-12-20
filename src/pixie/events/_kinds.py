@@ -164,7 +164,7 @@ MACHINE_INVENTORY_UPDATED = "machine.inventory.updated"
 from the live-env pixie CLI."""
 
 MACHINE_INVENTORY_CLEARED = "machine.inventory.cleared"
-"""POST /ui/machines/<mac>/re-inventory dropped the stored inventory so
+"""POST /ui/machines/re-inventory dropped the stored inventory so
 the next PXE boot re-runs the pixie-inventory pass."""
 
 MACHINE_FLASHED = "machine.flashed"
@@ -174,7 +174,7 @@ machine's boot_mode is NOT changed (the renderer gates the flash-once
 one-shot off ``flashed_at``)."""
 
 MACHINE_FLASH_REARMED = "machine.flash.rearmed"
-"""POST /ui/machines/<mac>/re-flash cleared the flash bookkeeping so a
+"""POST /ui/machines/re-flash cleared the flash bookkeeping so a
 pixie-flash-once machine flashes again on its next PXE."""
 
 # ---------- PXE plan render + status --------------------------------

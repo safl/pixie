@@ -13,6 +13,16 @@ operator-facing summary.
 
 ### Fixed
 
+- **Re-flash and Re-inventory check the MAC.** A POST to
+  `/ui/machines/re-flash` or `/ui/machines/re-inventory` with an
+  unparseable MAC returned a 500. A MAC that names no machine reported
+  success, recorded a re-arm or inventory-cleared event and redirected
+  to a machine page that does not exist. A MAC in another notation, such
+  as `AA-BB-CC-DD-EE-FF`, re-armed the machine but recorded the event
+  under that string, so it was missing from the machine's timeline. Both
+  actions now report an unparseable or unknown MAC and use the
+  canonical MAC for the event and the redirect.
+
 - **A failed decompression no longer leaves files behind.** Fetching
   an `img.gz`, `img.xz` or `img.zst` catalog entry decompresses it into
   a `decompress-*.raw` file under the state directory's `tmp/`. When
