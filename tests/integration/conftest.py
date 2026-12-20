@@ -7,11 +7,11 @@ port range is directly reachable from the test process) and a
 bind-mount for ``/var/lib/pixie`` (so tests can pre-place blobs on
 the host filesystem and observe state.db + artifacts/ directly).
 
-Skips + a note on the reason are the mode when podman is not on
-PATH or the image build refuses -- explicit unavailability beats
-silent-green fake tests. If the container fails to become healthy
-within ``_HEALTHZ_TIMEOUT`` we tear down + fail loudly with the
-tail of ``podman logs``.
+The tests skip when podman is not on PATH; CI sets
+``PIXIE_INTEGRATION_STRICT`` so that a skip fails there (see
+``_strict.py``). A failed image build or container start fails the
+tests, and so does a container that is not healthy within
+``_HEALTHZ_TIMEOUT``, with the tail of ``podman logs``.
 
 Session-scoped so the whole integration file shares one container.
 Each test cleans up its own catalog + exports via the HTTP API to
@@ -33,6 +33,13 @@ from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
+
+from tests.integration._strict import (
+    pytest_make_collect_report as pytest_make_collect_report,
+)
+from tests.integration._strict import (
+    pytest_runtest_makereport as pytest_runtest_makereport,
+)
 
 # Image tag used for the integration run. Kept out of the caller's
 # way so a co-located ``pixie:dev`` image from bare ``podman build``
@@ -124,7 +131,7 @@ def container(tmp_path_factory: pytest.TempPathFactory) -> Iterator[dict[str, ob
         check=False,
     )
     if build.returncode != 0:
-        pytest.skip(
+        pytest.fail(
             f"container build failed (rc={build.returncode})\n"
             f"--- stdout ---\n{build.stdout}\n--- stderr ---\n{build.stderr}"
         )
@@ -183,7 +190,7 @@ def container(tmp_path_factory: pytest.TempPathFactory) -> Iterator[dict[str, ob
         check=False,
     )
     if run.returncode != 0:
-        pytest.skip(f"container run failed (rc={run.returncode})\n--- stderr ---\n{run.stderr}")
+        pytest.fail(f"container run failed (rc={run.returncode})\n--- stderr ---\n{run.stderr}")
 
     try:
         _wait_healthz(HOST_HTTP_PORT, time.monotonic() + _HEALTHZ_TIMEOUT)
