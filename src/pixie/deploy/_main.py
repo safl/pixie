@@ -9,8 +9,8 @@ Subcommands mirror bty-lab's shape to keep operator muscle memory:
 
 Every subcommand takes an optional ``dest`` argument (defaults to the
 current directory). The ``deploy`` and ``purge`` subcommands shell out
-to ``podman compose`` (or ``docker compose``, or ``podman-compose``,
-whichever is on PATH) so pixie-lab does not carry its own container
+to ``podman-compose``, ``podman compose`` or ``docker compose``,
+whichever is on PATH, so pixie-lab does not carry its own container
 runtime.
 """
 
@@ -106,6 +106,31 @@ def _compose_cmd() -> list[str] | None:
         return ["podman", "compose"]
     if shutil.which("docker"):
         return ["docker", "compose"]
+    if shutil.which("podman"):
+        # docker-compose without docker: podman compose runs it as the
+        # provider, which needs the podman API socket (podman.socket).
+        return ["podman", "compose"]
+    return None
+
+
+_NO_RUNNER = (
+    "no compose runner on PATH (need podman-compose, podman with a compose "
+    "provider, or docker with the compose plugin)"
+)
+
+CONTAINER_NAME = "pixie"  # container_name in the compose.yml template
+
+
+def _container_tool() -> str | None:
+    """Path of the container CLI that matches the compose runner: docker
+    for ``docker compose``, podman otherwise; the other one when the
+    preferred one is missing."""
+    cmd = _compose_cmd()
+    docker_first = cmd == ["docker", "compose"]
+    order = ("docker", "podman") if docker_first else ("podman", "docker")
+    for name in order:
+        if path := shutil.which(name):
+            return path
     return None
 
 
@@ -120,7 +145,7 @@ def _pull_image(image: str) -> None:
     container tool is on PATH, or the pull errors (air-gapped, private
     registry), ``compose up`` still runs and surfaces the real problem;
     a mirror that already has the image just makes the pull a no-op."""
-    tool = shutil.which("podman") or shutil.which("docker")
+    tool = _container_tool()
     if tool is None:
         return
     print(
@@ -135,9 +160,7 @@ def _pull_image(image: str) -> None:
 def _compose_up(dest: Path, envvars: Path) -> None:
     cmd = _compose_cmd()
     if cmd is None:
-        raise RuntimeError(
-            "no compose runner on PATH (need one of: podman-compose, podman, docker)"
-        )
+        raise RuntimeError(_NO_RUNNER)
     try:
         subprocess.run(
             [*cmd, "--env-file", str(envvars), "up", "-d"],
@@ -153,18 +176,87 @@ def _compose_up(dest: Path, envvars: Path) -> None:
         ) from exc
 
 
-def _compose_down(dest: Path, envvars: Path) -> None:
+def _compose_down(dest: Path, envvars: Path) -> subprocess.CompletedProcess[str]:
     cmd = _compose_cmd()
     if cmd is None:
-        raise RuntimeError(
-            "no compose runner on PATH (need one of: podman-compose, podman, docker)"
-        )
-    subprocess.run(
+        raise RuntimeError(_NO_RUNNER)
+    return subprocess.run(
         [*cmd, "--env-file", str(envvars), "down", "--remove-orphans"],
         cwd=str(dest),
         check=False,
         capture_output=True,
+        text=True,
     )
+
+
+_WORKDIR_LABEL = "com.docker.compose.project.working_dir"
+
+
+def _query(tool: str, argv: list[str]) -> str:
+    """stdout of ``<tool> <argv>``. Raises RuntimeError on a non-zero exit,
+    so "could not ask" (no API socket, no permission) never reads as an
+    empty answer."""
+    proc = subprocess.run([tool, *argv], check=False, capture_output=True, text=True)
+    if proc.returncode != 0:
+        name = Path(tool).name
+        raise RuntimeError(f"{name} {argv[0]} failed (rc={proc.returncode}): {proc.stderr.strip()}")
+    return proc.stdout.strip()
+
+
+def _container_owner(tool: str) -> str | None:
+    """None when no ``pixie`` container exists; otherwise the compose
+    working directory it was created from, or "" when it has no such
+    label (created outside compose). The ID column keeps an unlabeled
+    container from printing an empty line that reads as "none"."""
+    out = _query(
+        tool,
+        [
+            "ps",
+            "-a",
+            "--filter",
+            f"name=^{CONTAINER_NAME}$",
+            "--format",
+            f'{{{{.ID}}}}\t{{{{.Label "{_WORKDIR_LABEL}"}}}}',
+        ],
+    )
+    lines = [line for line in out.splitlines() if line.strip()]
+    if not lines:
+        return None
+    owner = lines[0].partition("\t")[2].strip()
+    return "" if owner == "<no value>" else owner
+
+
+def _image_present(tool: str, image: str) -> bool:
+    return bool(_query(tool, ["images", "-q", image]))
+
+
+def _remove_image(tool: str | None, image: str) -> int:
+    """Remove ``image`` for ``pixie-lab purge --images``. Returns 0 when it
+    is gone or was never present, 1 when it could not be removed."""
+    if tool is None:
+        print(
+            f"pixie-lab purge: no podman or docker on PATH; cannot remove image {image}",
+            file=sys.stderr,
+        )
+        return 1
+    try:
+        present = _image_present(tool, image)
+    except RuntimeError as exc:
+        print(f"pixie-lab purge: {exc}; image {image} not removed", file=sys.stderr)
+        return 1
+    if not present:
+        print(f"pixie-lab purge: image {image} not present", file=sys.stderr)
+        return 0
+    rmi = subprocess.run([tool, "rmi", image], check=False, capture_output=True, text=True)
+    if rmi.returncode != 0:
+        print(
+            f"pixie-lab purge: could not remove image {image} "
+            f"(rc={rmi.returncode}): {rmi.stderr.strip()}",
+            file=sys.stderr,
+        )
+        return 1
+    print(f"pixie-lab purge: removed image {image}", file=sys.stderr)
+    return 0
 
 
 def _confirm(prompt: str, *, assume_yes: bool) -> bool:
@@ -306,7 +398,7 @@ def _cmd_purge(args: argparse.Namespace) -> int:
     # the plain stop is impactful -- it drops every nbdkit / qemu-nbd
     # export, so any target booted nbdboot off pixie loses its root.
     print(f"About to purge the pixie deploy at {dest}:", file=sys.stderr)
-    print("  - podman compose down (stop + remove the container)", file=sys.stderr)
+    print("  - compose down (stop + remove the container)", file=sys.stderr)
     if args.images:
         print("  - remove the pixie container image", file=sys.stderr)
     if remove_data:
@@ -327,20 +419,78 @@ def _cmd_purge(args: argparse.Namespace) -> int:
         return 1
 
     # 1. Stop + remove the container so nothing holds the data dir open.
-    if envvars.exists():
+    #    The container name is fixed, and podman-compose's down stops any
+    #    container of that name, so a ``pixie`` container created from
+    #    another directory is left alone. The compose exit status is not
+    #    trusted either (podman-compose exits 0 when its stop or rm
+    #    fails): nothing is removed until the container CLI reports no
+    #    ``pixie`` container.
+    tool = _container_tool()
+    try:
+        owner = _container_owner(tool) if tool is not None else None
+    except RuntimeError as exc:
+        print(f"pixie-lab purge: {exc}; nothing was removed.", file=sys.stderr)
+        return 1
+    if owner == "":
+        print(
+            f"pixie-lab purge: a {CONTAINER_NAME} container exists that compose did not "
+            f"create, so it cannot be tied to {dest}; nothing was changed.",
+            file=sys.stderr,
+        )
+        return 1
+    if owner is not None and Path(owner).resolve() != dest:
+        print(
+            f"pixie-lab purge: the {CONTAINER_NAME} container belongs to the deploy at "
+            f"{owner}, not {dest}; nothing was changed.",
+            file=sys.stderr,
+        )
+        return 1
+    down: subprocess.CompletedProcess[str] | None = None
+    if envvars.exists() and (dest / "compose.yml").exists():
         try:
-            _compose_down(dest, envvars)
+            down = _compose_down(dest, envvars)
         except RuntimeError as exc:
             print(f"pixie-lab purge: {exc}", file=sys.stderr)
             return 1
     else:
-        print("pixie-lab purge: no envvars; skipping compose down", file=sys.stderr)
+        print(
+            "pixie-lab purge: no envvars or compose.yml; skipping compose down",
+            file=sys.stderr,
+        )
+    down_output = (
+        f"\n--- compose down (rc={down.returncode}) stdout ---\n{down.stdout}"
+        f"\n--- stderr ---\n{down.stderr}"
+        if down is not None
+        else ""
+    )
+    if tool is not None:
+        try:
+            still_there = _container_owner(tool) is not None
+        except RuntimeError as exc:
+            print(f"pixie-lab purge: {exc}; nothing was removed.{down_output}", file=sys.stderr)
+            return 1
+        if still_there:
+            print(
+                f"pixie-lab purge: the {CONTAINER_NAME} container still exists; nothing "
+                f"was removed. Remove it ({Path(tool).name} rm -f {CONTAINER_NAME}) and "
+                f"re-run.{down_output}",
+                file=sys.stderr,
+            )
+            return 1
+    elif down is not None and down.returncode != 0:
+        print(
+            "pixie-lab purge: compose down failed and no podman or docker is on PATH "
+            f"to check for the container; nothing was removed.{down_output}",
+            file=sys.stderr,
+        )
+        return 1
 
-    # 2. Remove the container image.
+    # 2. Remove the container image. A failure is reported, and the
+    #    state removal below still runs; purge then exits non-zero.
+    rc = 0
     if args.images:
         image = _compose_image(dest) or f"{DEFAULT_IMAGE_REPO}:{pixie.__version__}"
-        subprocess.run(["podman", "rmi", image], check=False, capture_output=True)
-        print(f"pixie-lab purge: removed image {image}", file=sys.stderr)
+        rc = _remove_image(tool, image)
 
     # 3. Delete host state. ``data/`` is a bind mount, not a named
     #    volume, so podman never removes it -- we unlink it ourselves.
@@ -375,7 +525,7 @@ def _cmd_purge(args: argparse.Namespace) -> int:
                     file=sys.stderr,
                 )
 
-    return 0
+    return rc
 
 
 # ---------- CLI wiring -------------------------------------------------
