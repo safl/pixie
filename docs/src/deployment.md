@@ -38,7 +38,13 @@ pixie-lab deploy /opt/pixie
 
 `deploy` writes `compose.yml` + `envvars` (auto-filling a random admin
 password and the detected host address), brings the stack up with
-`podman compose`, and waits for `/healthz`. It refuses to overwrite an
+`podman compose`, and waits for `/healthz`. It picks the compose runner
+in this order: `podman-compose`; `podman compose` when no standalone
+`docker-compose` is installed; `docker compose` (the compose plugin)
+when docker is installed; otherwise `podman compose`, which then runs
+`docker-compose` as its provider and needs the podman API socket
+(`systemctl --user enable --now podman.socket`). A standalone
+`docker-compose` without podman is not supported. It refuses to overwrite an
 existing `compose.yml` (so a re-run on a populated directory won't clobber
 your stack), but it always (re)writes `envvars` with the resolved values.
 Pass `--admin-password` / `--host-addr` to pin those, or edit `envvars`
@@ -79,6 +85,13 @@ unattended). Flags choose how far the wipe goes:
 - `--images` - also remove the pixie container image.
 - `--all` - also delete the deploy directory (`compose.yml`,
   `envvars`); implies `--data`.
+
+Purge removes nothing while a container named `pixie` exists after the
+compose down, or while podman or docker cannot be asked whether one
+exists. It also refuses, before stopping anything, when the `pixie`
+container was created from another deploy directory or outside compose:
+the container name is fixed, and podman-compose stops any container of
+that name.
 
 With no flag, purge only stops the container and leaves state in place.
 Bring a config-preserved deploy back up with `COMPOSE_ENV_FILES=envvars

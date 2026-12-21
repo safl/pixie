@@ -154,7 +154,9 @@ def test_purge_data_yes_removes_bind_mounted_data(
     from pixie.deploy import _main
 
     monkeypatch.setattr(_main, "_compose_cmd", lambda: ["true"])
+    monkeypatch.setattr(_main, "_container_tool", lambda: None)
     (tmp_path / "envvars").write_text("PIXIE_ADMIN_PASSWORD=x\n")
+    (tmp_path / "compose.yml").write_text("services: {}\n")
     data = tmp_path / "data"
     data.mkdir()
     (data / "state.db").write_text("x")
@@ -169,7 +171,9 @@ def test_purge_yes_without_data_keeps_state(
     from pixie.deploy import _main
 
     monkeypatch.setattr(_main, "_compose_cmd", lambda: ["true"])
+    monkeypatch.setattr(_main, "_container_tool", lambda: None)
     (tmp_path / "envvars").write_text("x\n")
+    (tmp_path / "compose.yml").write_text("services: {}\n")
     data = tmp_path / "data"
     data.mkdir()
     args = _build_parser().parse_args(["purge", str(tmp_path), "--yes"])
@@ -184,6 +188,7 @@ def test_purge_without_yes_aborts_unattended(
 
     _fake_stdin_no_tty(monkeypatch)
     monkeypatch.setattr(_main, "_compose_cmd", lambda: ["true"])
+    monkeypatch.setattr(_main, "_container_tool", lambda: None)
     (tmp_path / "envvars").write_text("x\n")
     data = tmp_path / "data"
     data.mkdir()
@@ -196,6 +201,7 @@ def test_purge_all_removes_deploy_dir(tmp_path: Path, monkeypatch: pytest.Monkey
     from pixie.deploy import _main
 
     monkeypatch.setattr(_main, "_compose_cmd", lambda: ["true"])
+    monkeypatch.setattr(_main, "_container_tool", lambda: None)
     (tmp_path / "envvars").write_text("x\n")
     (tmp_path / "compose.yml").write_text("services: {}\n")
     (tmp_path / "data").mkdir()
@@ -213,6 +219,7 @@ def test_purge_all_reports_gracefully_when_dir_cannot_be_removed(
     from pixie.deploy import _main
 
     monkeypatch.setattr(_main, "_compose_cmd", lambda: ["true"])
+    monkeypatch.setattr(_main, "_container_tool", lambda: None)
     dest = tmp_path / "pixie"
     dest.mkdir()
     (dest / "envvars").write_text("x\n")
@@ -415,3 +422,266 @@ def test_wait_healthz_timeout_raises(monkeypatch: pytest.MonkeyPatch) -> None:
     # raises immediately without sleeping.
     with pytest.raises(RuntimeError, match="healthz timeout"):
         _main._wait_healthz("127.0.0.1", 8080, _main.time.monotonic() - 1)
+
+
+def test_compose_cmd_podman_with_docker_compose_and_no_docker(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from pixie.deploy import _main
+
+    _which_only(monkeypatch, {"podman", "docker-compose"})
+    assert _main._compose_cmd() == ["podman", "compose"]
+
+
+def test_compose_cmd_none_for_docker_compose_alone(monkeypatch: pytest.MonkeyPatch) -> None:
+    from pixie.deploy import _main
+
+    _which_only(monkeypatch, {"docker-compose"})
+    assert _main._compose_cmd() is None
+
+
+def _deploy_dir(tmp_path: Path) -> Path:
+    (tmp_path / "envvars").write_text("x\n")
+    (tmp_path / "compose.yml").write_text("services: {}\n")
+    (tmp_path / "data").mkdir()
+    return tmp_path / "data"
+
+
+class _FakeCli:
+    """Stands in for subprocess.run in _main. ``owner`` is what ``ps``
+    reports for the pixie container (None: absent), per call in turn;
+    the other fields set the return codes of the remaining commands."""
+
+    def __init__(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        *,
+        owner: list[str | None] | None = None,
+        ps_rc: int = 0,
+        down_rc: int = 0,
+        image_present: bool = True,
+        images_rc: int = 0,
+        rmi_rc: int = 0,
+    ) -> None:
+        import subprocess
+
+        from pixie.deploy import _main
+
+        self.calls: list[list[str]] = []
+        self.owner = list(owner or [None])
+        self.rcs = {"ps": ps_rc, "down": down_rc, "images": images_rc, "rmi": rmi_rc}
+        self.image_present = image_present
+
+        def fake_run(cmd: list[str], *_a: object, **_k: object) -> subprocess.CompletedProcess[str]:
+            self.calls.append(list(cmd))
+            verb = next((w for w in cmd if w in self.rcs), "")
+            rc = self.rcs.get(verb, 0)
+            out = ""
+            if verb == "ps" and rc == 0:
+                cur = self.owner.pop(0) if len(self.owner) > 1 else self.owner[0]
+                out = "" if cur is None else f"0cb1959914b3\t{cur}\n"
+            elif verb == "images" and rc == 0 and self.image_present:
+                out = "0123abcd\n"
+            return subprocess.CompletedProcess(cmd, rc, out, f"{verb} said no" if rc else "")
+
+        monkeypatch.setattr(_main.subprocess, "run", fake_run)
+
+    def verbs(self) -> list[str]:
+        return [next((w for w in c if w in self.rcs), c[0]) for c in self.calls]
+
+
+def test_purge_stops_when_the_container_is_still_there(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """podman-compose exits 0 when its stop or rm fails, so purge asks the
+    container CLI instead of trusting the compose exit status."""
+    from pixie.deploy import _main
+
+    _which_only(monkeypatch, {"podman-compose", "podman"})
+    _FakeCli(monkeypatch, owner=[str(tmp_path)])
+    data = _deploy_dir(tmp_path)
+    args = _build_parser().parse_args(["purge", str(tmp_path), "--data", "--yes"])
+    assert _main._cmd_purge(args) == 1
+    assert data.exists()
+    assert "podman rm -f pixie" in capsys.readouterr().err
+
+
+def test_purge_continues_when_down_fails_but_the_container_is_gone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pixie.deploy import _main
+
+    _which_only(monkeypatch, {"podman-compose", "podman"})
+    cli = _FakeCli(monkeypatch, owner=[str(tmp_path), None], down_rc=1)
+    data = _deploy_dir(tmp_path)
+    args = _build_parser().parse_args(["purge", str(tmp_path), "--data", "--yes"])
+    assert _main._cmd_purge(args) == 0
+    assert not data.exists()
+    assert cli.verbs() == ["ps", "down", "ps"]
+
+
+def test_purge_stops_when_the_container_cli_cannot_answer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """An unreachable API socket must not read as "no container"."""
+    from pixie.deploy import _main
+
+    _which_only(monkeypatch, {"podman-compose", "podman"})
+    cli = _FakeCli(monkeypatch, ps_rc=125)
+    data = _deploy_dir(tmp_path)
+    args = _build_parser().parse_args(["purge", str(tmp_path), "--data", "--yes"])
+    assert _main._cmd_purge(args) == 1
+    assert data.exists()
+    assert "podman ps failed (rc=125): ps said no" in capsys.readouterr().err
+    assert "down" not in cli.verbs()
+
+
+def test_purge_leaves_another_deploys_container_alone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """container_name is fixed and podman-compose's down stops any
+    container of that name, so purge must not run down for a pixie
+    container created from another directory."""
+    from pixie.deploy import _main
+
+    _which_only(monkeypatch, {"podman-compose", "podman"})
+    cli = _FakeCli(monkeypatch, owner=["/srv/other-pixie"])
+    data = _deploy_dir(tmp_path)
+    args = _build_parser().parse_args(["purge", str(tmp_path), "--data", "--yes"])
+    assert _main._cmd_purge(args) == 1
+    assert data.exists()
+    assert cli.verbs() == ["ps"]
+    assert "belongs to the deploy at /srv/other-pixie" in capsys.readouterr().err
+
+
+def test_purge_without_compose_yml_still_checks_the_container(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pixie.deploy import _main
+
+    _which_only(monkeypatch, {"podman-compose", "podman"})
+    cli = _FakeCli(monkeypatch, owner=[str(tmp_path)])
+    (tmp_path / "envvars").write_text("x\n")
+    data = tmp_path / "data"
+    data.mkdir()
+    args = _build_parser().parse_args(["purge", str(tmp_path), "--all", "--yes"])
+    assert _main._cmd_purge(args) == 1
+    assert data.exists()
+    assert cli.verbs() == ["ps", "ps"]  # no compose down without compose.yml
+
+
+def test_purge_without_compose_yml_removes_state_when_no_container(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pixie.deploy import _main
+
+    _which_only(monkeypatch, {"podman-compose", "podman"})
+    _FakeCli(monkeypatch)
+    (tmp_path / "envvars").write_text("x\n")
+    (tmp_path / "data").mkdir()
+    args = _build_parser().parse_args(["purge", str(tmp_path), "--all", "--yes"])
+    assert _main._cmd_purge(args) == 0
+    assert not tmp_path.exists()
+
+
+def test_purge_without_a_container_tool_trusts_the_down_status(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from pixie.deploy import _main
+
+    monkeypatch.setattr(_main, "_compose_cmd", lambda: ["false"])
+    monkeypatch.setattr(_main, "_container_tool", lambda: None)
+    data = _deploy_dir(tmp_path)
+    args = _build_parser().parse_args(["purge", str(tmp_path), "--data", "--yes"])
+    assert _main._cmd_purge(args) == 1
+    assert data.exists()
+    assert "no podman or docker is on PATH to check" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("present", "tool"),
+    [({"docker"}, "/usr/bin/docker"), ({"podman-compose", "podman"}, "/usr/bin/podman")],
+)
+def test_purge_images_uses_the_runners_container_tool(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, present: set[str], tool: str
+) -> None:
+    from pixie.deploy import _main
+
+    _which_only(monkeypatch, present)
+    cli = _FakeCli(monkeypatch)
+    args = _build_parser().parse_args(["purge", str(tmp_path), "--images", "--yes"])
+    assert _main._cmd_purge(args) == 0
+    assert {c[0] for c in cli.calls} == {tool}
+    assert cli.verbs() == ["ps", "ps", "images", "rmi"]
+
+
+def test_purge_images_reports_an_absent_image_as_not_present(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from pixie.deploy import _main
+
+    _which_only(monkeypatch, {"podman"})
+    cli = _FakeCli(monkeypatch, image_present=False)
+    args = _build_parser().parse_args(["purge", str(tmp_path), "--images", "--yes"])
+    assert _main._cmd_purge(args) == 0
+    assert "not present" in capsys.readouterr().err
+    assert "rmi" not in cli.verbs()
+
+
+def test_purge_images_reports_an_unanswered_image_query(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from pixie.deploy import _main
+
+    _which_only(monkeypatch, {"podman"})
+    cli = _FakeCli(monkeypatch, images_rc=125)
+    args = _build_parser().parse_args(["purge", str(tmp_path), "--images", "--yes"])
+    assert _main._cmd_purge(args) == 1
+    err = capsys.readouterr().err
+    assert "podman images failed (rc=125)" in err and "not present" not in err
+    assert "rmi" not in cli.verbs()
+
+
+def test_purge_images_reports_a_failed_rmi(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from pixie.deploy import _main
+
+    _which_only(monkeypatch, {"podman"})
+    _FakeCli(monkeypatch, rmi_rc=1)
+    data = tmp_path / "data"
+    data.mkdir()
+    args = _build_parser().parse_args(["purge", str(tmp_path), "--images", "--data", "--yes"])
+    assert _main._cmd_purge(args) == 1
+    assert not data.exists()  # the state removal still ran
+    err = capsys.readouterr().err
+    assert "could not remove image" in err and "rmi said no" in err
+    assert "removed image" not in err
+
+
+def test_purge_images_without_a_container_tool(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from pixie.deploy import _main
+
+    _which_only(monkeypatch, set())
+    args = _build_parser().parse_args(["purge", str(tmp_path), "--images", "--yes"])
+    assert _main._cmd_purge(args) == 1
+    assert "no podman or docker on PATH" in capsys.readouterr().err
+
+
+def test_purge_refuses_a_pixie_container_compose_did_not_create(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """podman prints an empty label for a container started outside
+    compose (podman run, a quadlet); it must not read as "no container"."""
+    from pixie.deploy import _main
+
+    _which_only(monkeypatch, {"podman-compose", "podman"})
+    cli = _FakeCli(monkeypatch, owner=[""])
+    data = _deploy_dir(tmp_path)
+    args = _build_parser().parse_args(["purge", str(tmp_path), "--data", "--yes"])
+    assert _main._cmd_purge(args) == 1
+    assert data.exists()
+    assert cli.verbs() == ["ps"]
+    assert "compose did not create" in capsys.readouterr().err

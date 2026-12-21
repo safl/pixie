@@ -13,6 +13,24 @@ operator-facing summary.
 
 ### Fixed
 
+- **`pixie-lab purge` removes nothing while the container may still
+  run.** `purge` ignored the result of `compose down` and went on to
+  delete `data/`. It now asks podman or docker for a `pixie` container
+  after the down, and removes state only when there is none; an error
+  from that query also stops it. Before stopping anything, it refuses
+  when the `pixie` container was created from another deploy directory
+  or outside compose, since podman-compose's down stops any container of
+  that name.
+  `purge` skips `compose down` when the deploy has no `compose.yml`.
+  `purge --images` always ran `podman rmi`, failed with a traceback when
+  podman was missing, and printed "removed image" whatever `rmi`
+  returned. It now uses the container CLI that matches the compose
+  runner, reports an absent image as not present, and reports a failed
+  removal with exit status 1 after the remaining steps. A host with
+  podman and `docker-compose` but no docker now deploys with `podman
+  compose` instead of reporting "no compose runner"; see the deployment
+  guide for the podman API socket that this needs.
+
 - **Machine actions report a bad or unknown MAC.** A POST to
   `/ui/machines/re-flash` or `/ui/machines/re-inventory` with an
   unparseable MAC returned a 500. A MAC that names no machine reported
