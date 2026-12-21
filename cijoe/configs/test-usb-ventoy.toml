@@ -38,7 +38,7 @@ system_args.kwa = { cpu = "host", smp = 2, m = "4G", accel = "kvm" }
 system_args.raw = "-drive file={{ local.env.HOME }}/system_imaging/usb-ventoy/disk.img,format=raw,if=ide -no-reboot"
 system_args.tcp_forward = { host = 12223, guest = 22 }
 
-[cijoe.transport.usb_ventoy_guest]
+[cijoe.targets.usb_ventoy_guest.ssh]
 username = "root"
 password = "pixie"
 hostname = "localhost"

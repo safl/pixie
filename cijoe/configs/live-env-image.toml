@@ -11,7 +11,7 @@
 [pixie]
 variant = "live-env-image"
 
-[cijoe.workflow]
+[cijoe.task]
 fail_fast = true
 
 [live-env-image]

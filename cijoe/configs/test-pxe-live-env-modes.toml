@@ -16,7 +16,7 @@
 [pixie]
 variant = "test-pxe-live-env-modes"
 
-[cijoe.workflow]
+[cijoe.task]
 fail_fast = true
 
 [test.pxe]

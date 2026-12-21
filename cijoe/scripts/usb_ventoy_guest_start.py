@@ -11,7 +11,7 @@ Why a local copy: Ventoy adds a chainload phase (menu -> grub ->
 .iso -> initrd -> squashfs) on top of the pixie live env's normal
 boot, which routinely pushes the time-to-login past the 180-second
 ceiling baked into the upstream script. The YAML's
-``core.wait_for_transport`` step already polls SSH readiness with
+``core.wait_for_target`` step already polls SSH readiness with
 its own (configurable) timeout, so this script intentionally splits
 "start the guest" from "wait for it to be reachable" -- the latter
 is the only concern that needs a tunable timeout.
@@ -44,5 +44,5 @@ def main(args, cijoe):
         log.error(f"guest.start() : err({err})")
         return err
 
-    log.info(f"guest '{args.guest_name}' started; readiness handled by wait_for_transport")
+    log.info(f"guest '{args.guest_name}' started; readiness handled by wait_for_target")
     return 0
