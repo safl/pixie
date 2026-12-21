@@ -1465,8 +1465,9 @@ def create_app() -> FastAPI:
                 extra_cmdline=extra_cmdline,
                 overlay_alias=resolved,
             )
-        except BadMac:
+        except BadMac as exc:
             # No valid per-machine URL to redirect to; fall back to the list.
+            set_flash(request, f"Bind rejected: {exc}", "danger")
             return RedirectResponse(url="/ui/machines", status_code=status.HTTP_303_SEE_OTHER)
         except ValueError as exc:
             return RedirectResponse(
@@ -2048,13 +2049,16 @@ def create_app() -> FastAPI:
 
         try:
             canon = normalise_mac(mac)
-        except BadMac:
+        except BadMac as exc:
+            set_flash(request, f"Delete rejected: {exc}", "danger")
             return _list_redirect("/ui/machines", return_qs)
         # Same shared path as the JSON API: releases any overlay hold +
         # emits machine.deleted, so the audit trail no longer depends on
         # which door the delete came through.
-        delete_machine_row(request.app.state, canon)
-        set_flash(request, f"Deleted machine {canon}.", "success")
+        if delete_machine_row(request.app.state, canon):
+            set_flash(request, f"Deleted machine {canon}.", "success")
+        else:
+            set_flash(request, f"No machine {canon}; nothing to delete.", "danger")
         return _list_redirect("/ui/machines", return_qs)
 
     @app.post("/ui/machines/re-inventory")

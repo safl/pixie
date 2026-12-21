@@ -68,3 +68,20 @@ def test_unparseable_mac_message_is_capped(client: TestClient) -> None:
     page = c.get("/ui/machines").text
     assert "invalid mac" in page and "x" * 64 in page
     assert "x" * 65 not in page
+
+
+def test_delete_unknown_mac_reports_no_machine(client: TestClient) -> None:
+    c = authed(client)
+    r = c.post("/ui/machines/delete", data={"mac": "aa:bb:cc:dd:ee:98"}, follow_redirects=False)
+    assert r.status_code == 303
+    page = c.get("/ui/machines").text
+    assert "No machine aa:bb:cc:dd:ee:98" in page
+    assert "Deleted machine" not in page
+
+
+def test_delete_reports_an_unparseable_mac(client: TestClient) -> None:
+    c = authed(client)
+    r = c.post("/ui/machines/delete", data={"mac": "not-a-mac"}, follow_redirects=False)
+    assert r.status_code == 303
+    assert r.headers["location"] == "/ui/machines"
+    assert "Delete rejected: invalid mac" in c.get("/ui/machines").text

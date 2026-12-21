@@ -61,10 +61,9 @@ def test_ui_machines_bind_form_creates_row(client: TestClient) -> None:
     assert "aa:bb:cc:dd:ee:00" in body
 
 
-def test_ui_machines_bind_form_bad_mac_silently_redirects(client: TestClient) -> None:
-    """A garbage MAC does NOT 500 the form -- it just returns to the
-    machines page without creating a row. A field-error flash channel
-    lands in a follow-up PR."""
+def test_ui_machines_bind_form_bad_mac_redirects_with_an_error(client: TestClient) -> None:
+    """A garbage MAC does NOT 500 the form: it returns to the machines
+    page with an error flash and creates no row."""
     c = _authed(client)
     r = c.post(
         "/ui/machines/bind",
@@ -72,8 +71,9 @@ def test_ui_machines_bind_form_bad_mac_silently_redirects(client: TestClient) ->
         follow_redirects=False,
     )
     assert r.status_code == 303
-    body = c.get("/ui/machines").text
-    assert "not-a-mac" not in body
+    assert r.headers["location"] == "/ui/machines"
+    assert "Bind rejected: invalid mac" in c.get("/ui/machines").text
+    assert client.app.state.machines_store.list() == []  # type: ignore[attr-defined]
 
 
 def test_list_action_redirect_preserves_the_filter(client: TestClient) -> None:
