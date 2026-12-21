@@ -49,6 +49,11 @@ on:
     tags: ["v*"]
   workflow_dispatch:
 
+env:
+  # One cijoe version for every job: an unpinned install picked up each new
+  # release, including any that drops the interfaces the configs use.
+  CIJOE_VERSION: "0.9.72"
+
 permissions:
   contents: read
 
@@ -181,7 +186,7 @@ jobs:
           docker --version
 
       - name: Install cijoe
-        run: pipx install --force cijoe
+        run: pipx install --force "cijoe==${CIJOE_VERSION}"
 
       - name: Install uv
         uses: astral-sh/setup-uv@v8.1.0
@@ -242,7 +247,7 @@ jobs:
           ls -la /dev/nbd0
 
       - name: Install cijoe
-        run: pipx install --force cijoe
+        run: pipx install --force "cijoe==${CIJOE_VERSION}"
 
       - name: Install uv
         uses: astral-sh/setup-uv@v8.1.0
@@ -306,7 +311,7 @@ jobs:
           ls -la /dev/kvm
 
       - name: Install cijoe
-        run: pipx install --force cijoe
+        run: pipx install --force "cijoe==${CIJOE_VERSION}"
 
       - name: Install uv
         uses: astral-sh/setup-uv@v8.1.0
@@ -366,7 +371,7 @@ jobs:
           ls -la /dev/kvm
 
       - name: Install cijoe
-        run: pipx install --force cijoe
+        run: pipx install --force "cijoe==${CIJOE_VERSION}"
 
       - name: Install uv
         uses: astral-sh/setup-uv@v8.1.0
@@ -425,7 +430,7 @@ jobs:
           ls -la /dev/kvm
 
       - name: Install cijoe
-        run: pipx install --force cijoe
+        run: pipx install --force "cijoe==${CIJOE_VERSION}"
 
       - name: Install uv
         uses: astral-sh/setup-uv@v8.1.0
@@ -483,7 +488,7 @@ jobs:
           ls -la /dev/kvm
 
       - name: Install cijoe
-        run: pipx install --force cijoe
+        run: pipx install --force "cijoe==${CIJOE_VERSION}"
 
       - name: Install uv
         uses: astral-sh/setup-uv@v8.1.0

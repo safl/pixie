@@ -12,7 +12,7 @@
 [pixie]
 variant = "test-pxe"
 
-[cijoe.workflow]
+[cijoe.task]
 fail_fast = true
 
 [test.pxe]

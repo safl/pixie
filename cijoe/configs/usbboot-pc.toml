@@ -22,7 +22,7 @@
 [pixie]
 variant = "usbboot-pc"
 
-[cijoe.workflow]
+[cijoe.task]
 fail_fast = true
 
 # Where the published artifact lands. Mirrors the netboot-pc

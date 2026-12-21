@@ -6,6 +6,8 @@
 
 UV      ?= uv
 VARIANT ?= usbboot-pc
+# Keep equal to CIJOE_VERSION in .github/workflows/cicd.yaml.
+CIJOE_VERSION ?= 0.9.72
 
 # Per-variant cijoe workflow file under cijoe/tasks/. The variant
 # string carries the hardware family (``pc`` for generic x86 BIOS /
@@ -36,7 +38,7 @@ help:
 	@echo "  wheel         uv build  -> dist/pixie_lab-X.Y.Z-py3-none-any.whl + sdist"
 	@echo ""
 	@echo "Media (cijoe pipelines under cijoe/; require passwordless sudo):"
-	@echo "  media-deps    pipx install cijoe"
+	@echo "  media-deps    pipx install cijoe==$(CIJOE_VERSION)"
 	@echo "  build         build a media image (override VARIANT below)"
 	@echo "                  -> ~/system_imaging/disk/pixie-<variant>.*"
 	@echo "  live-env-image  build the pixie-live-env disk image (arch-headless"
@@ -83,7 +85,7 @@ wheel:
 # ---------- Media (pixie-media/ via cijoe) -------------------------------
 
 media-deps:
-	pipx install cijoe
+	pipx install --force "cijoe==$(CIJOE_VERSION)"
 	pipx ensurepath
 
 # Build a media image (VARIANT=usbboot-pc, the only variant):

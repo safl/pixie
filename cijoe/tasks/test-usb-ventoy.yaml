@@ -22,7 +22,7 @@ doc: |
 
   Structural checks run first (fast fail on a broken bake); the boot
   contracts are checked in-VM over the ``usb_ventoy_guest`` SSH
-  transport.
+  target.
 
 steps:
 - name: verify_iso_structure
@@ -33,7 +33,7 @@ steps:
 
 - name: guest_start
   # Local variant of qemu.guest_start that skips the hardcoded 180s
-  # is_up wait; readiness is wait_for_transport's job below. Ventoy
+  # is_up wait; readiness is wait_for_target's job below. Ventoy
   # menu + chainload + pixie live env boot routinely exceeds 180s
   # under nested KVM on GHA runners.
   uses: usb_ventoy_guest_start
@@ -41,10 +41,10 @@ steps:
     guest_name: usb-ventoy
 
 - name: wait_for_guest_ssh
-  uses: core.wait_for_transport
+  uses: core.wait_for_target
+  target: usb_ventoy_guest
   with:
     state: up
-    transport_name: usb_ventoy_guest
     # 480s budget: GHA ubuntu-latest under nested KVM boots the pixie
     # live env in ~90-120s; Ventoy adds ~30-60s of menu + chainload;
     # sshd readiness lags login by ~10s. Anything past 480s is a real
@@ -54,8 +54,8 @@ steps:
 
 - name: probe_boot_state
   uses: core.cmdrunner
+  target: usb_ventoy_guest
   with:
-    transport: usb_ventoy_guest
     commands:
     # Wait for boot to settle before probing. ``pixie-images-discover``
     # is ordered after the (never-appearing under Ventoy)
@@ -75,8 +75,8 @@ steps:
 
 - name: assert_ventoy_contract
   uses: core.cmdrunner
+  target: usb_ventoy_guest
   with:
-    transport: usb_ventoy_guest
     commands:
     - "systemctl is-system-running --wait || true"
     # No PIXIE_IMGS on the booted device (Ventoy loop-boot contract).
@@ -89,8 +89,8 @@ steps:
 
 - name: assert_wizard_rendered_on_tty1
   uses: core.cmdrunner
+  target: usb_ventoy_guest
   with:
-    transport: usb_ventoy_guest
     commands:
     # ``pixie-on-tty1.service`` execs the pixie CLI; with no
     # ``pixie.server=`` on the cmdline (USB-local path) it runs the
@@ -107,8 +107,8 @@ steps:
 
 - name: poweroff_guest
   uses: core.cmdrunner
+  target: usb_ventoy_guest
   with:
-    transport: usb_ventoy_guest
     commands:
     # Deferred so the SSH command returns before sshd goes down; an
     # immediate poweroff can drop the session before the exit status
