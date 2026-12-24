@@ -14,16 +14,14 @@ import contextlib
 import json
 import re
 import sqlite3
-import threading
-from collections.abc import Generator, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from pixie._db import WRITE_LOCK, connect
 from pixie._util import now_iso
 from pixie.images import is_sha256_hex
-
-_DB_WRITE_LOCK = threading.Lock()
 
 # Boot modes pixie renders a plan for. The set is closed on purpose:
 # an unknown mode on a row would silently fall through to the default
@@ -472,30 +470,19 @@ class MachinesStore:
         self._ensure_schema()
 
     def _ensure_schema(self) -> None:
-        with self._conn() as conn:
+        with connect(self.db_path) as conn:
             conn.executescript(_SCHEMA)
             _migrate_schema(conn)
             conn.execute(_NAME_INDEX)
 
-    @contextlib.contextmanager
-    def _conn(self) -> Generator[sqlite3.Connection]:
-        conn = sqlite3.connect(str(self.db_path))
-        conn.execute("PRAGMA busy_timeout = 5000")  # wait out a concurrent writer, don't error
-        conn.row_factory = sqlite3.Row
-        try:
-            yield conn
-            conn.commit()
-        finally:
-            conn.close()
-
     def list(self) -> list[Machine]:
-        with self._conn() as conn:
+        with connect(self.db_path) as conn:
             rows = conn.execute("SELECT * FROM machines ORDER BY mac").fetchall()
         return [_row(r) for r in rows]
 
     def get(self, mac: str) -> Machine | None:
         canon = normalise_mac(mac)
-        with self._conn() as conn:
+        with connect(self.db_path) as conn:
             row = conn.execute("SELECT * FROM machines WHERE mac = ?", (canon,)).fetchone()
         return _row(row) if row else None
 
@@ -506,7 +493,7 @@ class MachinesStore:
             return self.get(ref)
         except BadMac:
             pass
-        with self._conn() as conn:
+        with connect(self.db_path) as conn:
             row = conn.execute(
                 "SELECT * FROM machines WHERE name = ?", ((ref or "").strip().lower(),)
             ).fetchone()
@@ -520,7 +507,7 @@ class MachinesStore:
         canon = normalise_mac(mac)
         clean = validate_name(name)
         now = now_iso()
-        with _DB_WRITE_LOCK, self._conn() as conn:
+        with WRITE_LOCK, connect(self.db_path) as conn:
             holder = conn.execute(
                 "SELECT mac FROM machines WHERE name = ? AND mac != ?", (clean, canon)
             ).fetchone()
@@ -598,7 +585,7 @@ class MachinesStore:
             )
 
         now = now_iso()
-        with _DB_WRITE_LOCK, self._conn() as conn:
+        with WRITE_LOCK, connect(self.db_path) as conn:
             existing = conn.execute("SELECT * FROM machines WHERE mac = ?", (canon,)).fetchone()
             # Flash modes need to know which disk to overwrite. The live
             # env matches ``target_disk_serial`` against currently-attached
@@ -687,7 +674,7 @@ class MachinesStore:
         canon = normalise_mac(mac)
         mode = self._default_boot_mode
         now = now_iso()
-        with _DB_WRITE_LOCK, self._conn() as conn:
+        with WRITE_LOCK, connect(self.db_path) as conn:
             existing = conn.execute("SELECT * FROM machines WHERE mac = ?", (canon,)).fetchone()
             if existing is None:
                 conn.execute(
@@ -713,7 +700,7 @@ class MachinesStore:
 
     def delete(self, mac: str) -> bool:
         canon = normalise_mac(mac)
-        with _DB_WRITE_LOCK, self._conn() as conn:
+        with WRITE_LOCK, connect(self.db_path) as conn:
             cur = conn.execute("DELETE FROM machines WHERE mac = ?", (canon,))
             return cur.rowcount > 0
 
@@ -728,7 +715,7 @@ class MachinesStore:
         canon = normalise_mac(mac)
         now = now_iso()
         labels_json = _labels_to_json(list(labels or []))
-        with _DB_WRITE_LOCK, self._conn() as conn:
+        with WRITE_LOCK, connect(self.db_path) as conn:
             existing = conn.execute("SELECT * FROM machines WHERE mac = ?", (canon,)).fetchone()
             if existing is None:
                 conn.execute(
@@ -762,7 +749,7 @@ class MachinesStore:
         the operator can see the last flash and the renderer can gate the
         ``pixie-flash-once`` one-shot. No-op on a missing row."""
         canon = normalise_mac(mac)
-        with _DB_WRITE_LOCK, self._conn() as conn:
+        with WRITE_LOCK, connect(self.db_path) as conn:
             conn.execute(
                 "UPDATE machines SET flashed_at = ?, flashed_image_sha256 = ?, updated_at = ? "
                 "WHERE mac = ?",
@@ -775,7 +762,7 @@ class MachinesStore:
         missing row; leaves ``boot_mode`` untouched.
         Returns False when no machine has ``mac``."""
         canon = normalise_mac(mac)
-        with _DB_WRITE_LOCK, self._conn() as conn:
+        with WRITE_LOCK, connect(self.db_path) as conn:
             cur = conn.execute(
                 "UPDATE machines SET flashed_at = '', flashed_image_sha256 = '', updated_at = ? "
                 "WHERE mac = ?",
@@ -790,7 +777,7 @@ class MachinesStore:
         ``PxeRenderer.render``). No-op on a missing row.
         Returns False when no machine has ``mac``."""
         canon = normalise_mac(mac)
-        with _DB_WRITE_LOCK, self._conn() as conn:
+        with WRITE_LOCK, connect(self.db_path) as conn:
             cur = conn.execute(
                 "UPDATE machines SET inventory_json = '', inventory_at = '', updated_at = ? "
                 "WHERE mac = ?",
@@ -806,7 +793,7 @@ class MachinesStore:
         canon = normalise_mac(mac)
         now = now_iso()
         blob = json.dumps(inventory)
-        with _DB_WRITE_LOCK, self._conn() as conn:
+        with WRITE_LOCK, connect(self.db_path) as conn:
             existing = conn.execute("SELECT * FROM machines WHERE mac = ?", (canon,)).fetchone()
             if existing is None:
                 conn.execute(

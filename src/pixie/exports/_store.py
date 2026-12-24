@@ -8,20 +8,17 @@ port + status are refreshed at spawn time.
 
 from __future__ import annotations
 
-import contextlib
 import logging
 import sqlite3
-import threading
-from collections.abc import Generator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from pixie._db import WRITE_LOCK, connect
 from pixie._util import now_iso
 
 _log = logging.getLogger(__name__)
 
-_DB_WRITE_LOCK = threading.Lock()
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS exports (
@@ -161,7 +158,7 @@ class ExportsStore:
         self._ensure_schema()
 
     def _ensure_schema(self) -> None:
-        with self._conn() as conn:
+        with connect(self.db_path) as conn:
             conn.executescript(_SCHEMA)
             _migrate_overlays_schema(conn)
             conn.executescript(_OVERLAYS_SCHEMA)
@@ -174,31 +171,20 @@ class ExportsStore:
                     "ALTER TABLE overlays ADD COLUMN size_bytes INTEGER NOT NULL DEFAULT 0"
                 )
 
-    @contextlib.contextmanager
-    def _conn(self) -> Generator[sqlite3.Connection]:
-        conn = sqlite3.connect(str(self.db_path))
-        conn.execute("PRAGMA busy_timeout = 5000")  # wait out a concurrent writer, don't error
-        conn.row_factory = sqlite3.Row
-        try:
-            yield conn
-            conn.commit()
-        finally:
-            conn.close()
-
     # ---------- CRUD ------------------------------------------------
 
     def list(self) -> list[Export]:
-        with self._conn() as conn:
+        with connect(self.db_path) as conn:
             rows = conn.execute("SELECT * FROM exports ORDER BY name").fetchall()
         return [_row_to_export(r) for r in rows]
 
     def get(self, name: str) -> Export | None:
-        with self._conn() as conn:
+        with connect(self.db_path) as conn:
             row = conn.execute("SELECT * FROM exports WHERE name = ?", (name,)).fetchone()
         return _row_to_export(row) if row else None
 
     def upsert(self, export: Export) -> None:
-        with _DB_WRITE_LOCK, self._conn() as conn:
+        with WRITE_LOCK, connect(self.db_path) as conn:
             conn.execute(
                 """
                 INSERT OR REPLACE INTO exports (
@@ -218,7 +204,7 @@ class ExportsStore:
             )
 
     def delete(self, name: str) -> bool:
-        with _DB_WRITE_LOCK, self._conn() as conn:
+        with WRITE_LOCK, connect(self.db_path) as conn:
             cur = conn.execute("DELETE FROM exports WHERE name = ?", (name,))
             return cur.rowcount > 0
 
@@ -232,7 +218,7 @@ class ExportsStore:
     ) -> None:
         """Refresh the transient fields (port + status + error) after
         a spawn attempt. Silent on missing row (raced with a delete)."""
-        with _DB_WRITE_LOCK, self._conn() as conn:
+        with WRITE_LOCK, connect(self.db_path) as conn:
             conn.execute(
                 """
                 UPDATE exports
@@ -246,7 +232,7 @@ class ExportsStore:
         """Move a ``running`` row to ``error`` with no port. Returns True
         iff this call changed the row, so of several concurrent callers
         that saw the process gone, exactly one records the exit."""
-        with _DB_WRITE_LOCK, self._conn() as conn:
+        with WRITE_LOCK, connect(self.db_path) as conn:
             cur = conn.execute(
                 """
                 UPDATE exports
@@ -327,38 +313,27 @@ class OverlaysStore:
     def __init__(self, db_path: Path) -> None:
         self.db_path = Path(db_path)
 
-    @contextlib.contextmanager
-    def _conn(self) -> Generator[sqlite3.Connection]:
-        conn = sqlite3.connect(str(self.db_path))
-        conn.execute("PRAGMA busy_timeout = 5000")  # wait out a concurrent writer, don't error
-        conn.row_factory = sqlite3.Row
-        try:
-            yield conn
-            conn.commit()
-        finally:
-            conn.close()
-
     def list_all(self) -> list[Overlay]:
-        with self._conn() as conn:
+        with connect(self.db_path) as conn:
             rows = conn.execute("SELECT * FROM overlays ORDER BY alias").fetchall()
         return [_row_to_overlay(r) for r in rows]
 
     def get(self, alias: str) -> Overlay | None:
-        with self._conn() as conn:
+        with connect(self.db_path) as conn:
             row = conn.execute("SELECT * FROM overlays WHERE alias = ?", (alias,)).fetchone()
         return _row_to_overlay(row) if row else None
 
     def list_for_image(self, image_sha: str) -> list[Overlay]:
         """Every overlay over this base image. Drives the bind-form
         picker (which aliases a machine could attach for this image)."""
-        with self._conn() as conn:
+        with connect(self.db_path) as conn:
             rows = conn.execute(
                 "SELECT * FROM overlays WHERE image_sha = ? ORDER BY alias", (image_sha,)
             ).fetchall()
         return [_row_to_overlay(r) for r in rows]
 
     def upsert(self, ov: Overlay) -> None:
-        with _DB_WRITE_LOCK, self._conn() as conn:
+        with WRITE_LOCK, connect(self.db_path) as conn:
             conn.execute(
                 """
                 INSERT OR REPLACE INTO overlays (
@@ -385,34 +360,34 @@ class OverlaysStore:
         """Record a new provisioned virtual size after a grow. The qcow2
         resize + the target-side ``resize2fs`` happen at the call site;
         this just keeps the row in step for display + grow validation."""
-        with _DB_WRITE_LOCK, self._conn() as conn:
+        with WRITE_LOCK, connect(self.db_path) as conn:
             conn.execute(
                 "UPDATE overlays SET size_bytes = ? WHERE alias = ?",
                 (int(size_bytes), alias),
             )
 
     def delete(self, alias: str) -> bool:
-        with _DB_WRITE_LOCK, self._conn() as conn:
+        with WRITE_LOCK, connect(self.db_path) as conn:
             cur = conn.execute("DELETE FROM overlays WHERE alias = ?", (alias,))
             return cur.rowcount > 0
 
     def update_runtime(self, alias: str, *, nbd_port: int, status: str, error: str = "") -> None:
         """Refresh transient port + status after a qemu-nbd spawn."""
-        with _DB_WRITE_LOCK, self._conn() as conn:
+        with WRITE_LOCK, connect(self.db_path) as conn:
             conn.execute(
                 "UPDATE overlays SET nbd_port = ?, status = ?, error = ? WHERE alias = ?",
                 (nbd_port, status, error, alias),
             )
 
     def touch_last_boot(self, alias: str) -> None:
-        with _DB_WRITE_LOCK, self._conn() as conn:
+        with WRITE_LOCK, connect(self.db_path) as conn:
             conn.execute("UPDATE overlays SET last_boot_at = ? WHERE alias = ?", (now_iso(), alias))
 
     def attach(self, alias: str, mac: str) -> None:
         """Record ``mac`` as the exclusive writer of ``alias``.
         Single-writer is enforced at the call site (bind route + renderer
         refuse a hand-off to a different mac); this just records it."""
-        with _DB_WRITE_LOCK, self._conn() as conn:
+        with WRITE_LOCK, connect(self.db_path) as conn:
             conn.execute("UPDATE overlays SET attached_mac = ? WHERE alias = ?", (mac, alias))
 
     def try_claim(self, alias: str, mac: str) -> bool:
@@ -426,7 +401,7 @@ class OverlaysStore:
         write, last-one-wins. The conditional ``UPDATE`` makes the claim
         a single atomic step so exactly one wins.
         """
-        with _DB_WRITE_LOCK, self._conn() as conn:
+        with WRITE_LOCK, connect(self.db_path) as conn:
             cur = conn.execute(
                 "UPDATE overlays SET attached_mac = ? WHERE alias = ? AND attached_mac IN ('', ?)",
                 (mac, alias, mac),
@@ -435,14 +410,14 @@ class OverlaysStore:
 
     def detach(self, alias: str) -> None:
         """Release the writer hold on ``alias`` (attached_mac -> '')."""
-        with _DB_WRITE_LOCK, self._conn() as conn:
+        with WRITE_LOCK, connect(self.db_path) as conn:
             conn.execute("UPDATE overlays SET attached_mac = '' WHERE alias = ?", (alias,))
 
     def detach_mac(self, mac: str, *, keep: str = "") -> None:
         """Release every alias ``mac`` holds except ``keep`` -- called
         when a machine rebinds away so a stale hold can't block another
         machine from attaching."""
-        with _DB_WRITE_LOCK, self._conn() as conn:
+        with WRITE_LOCK, connect(self.db_path) as conn:
             conn.execute(
                 "UPDATE overlays SET attached_mac = '' WHERE attached_mac = ? AND alias != ?",
                 (mac, keep),
