@@ -102,10 +102,19 @@ src = "https://example.com/lonely.img.gz"
 format = "img.gz"
 netboot_ref = "sibling that never was"
 """
+    long_ref = "r" * 200
+    toml += (
+        f'[[images]]\nname = "x"\nsrc = "https://e/x"\nformat = "img"\nnetboot_ref = "{long_ref}"\n'
+    ).encode()
     entries = parse_catalog_toml(toml)
-    assert len(entries) == 1
+    assert len(entries) == 2
     assert entries[0].netboot_src == ""
-    assert any("netboot_ref" in rec.message and "no entry" in rec.message for rec in caplog.records)
+    assert [rec.getMessage() for rec in caplog.records] == [
+        "catalog.toml: 'lonely': netboot_ref 'sibling that never was' names no entry "
+        "in this catalog; netboot_src left empty",
+        f"catalog.toml: 'x': netboot_ref {'r' * 80 + '...'!r} names no entry "
+        "in this catalog; netboot_src left empty",
+    ]
 
 
 def test_parse_drops_incomplete_rows(caplog: pytest.LogCaptureFixture) -> None:
@@ -130,7 +139,10 @@ format = "img.gz"
 """
     entries = parse_catalog_toml(toml)
     assert [e.name for e in entries] == ["ok"]
-    assert sum("missing name/src/format" in r.message for r in caplog.records) == 2
+    assert [r.getMessage() for r in caplog.records] == [
+        "catalog.toml: dropped 'no-src': no src",
+        "catalog.toml: dropped row 3: no name",
+    ]
 
 
 def test_to_dict_shape() -> None:

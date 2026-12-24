@@ -230,8 +230,8 @@ def catalog_toml(request: Request) -> Response:
 
     The wizard (``pixie.tui._app._TuiState.__init__``) defaults its
     catalog source to ``<server>/catalog.toml`` in server-driven
-    mode, and its parser (``pixie.tui_catalog.load_bytes``) only
-    understands ``version = 1`` + ``[[images]]``. Without this
+    mode, and reads it with the server's own parser
+    (:func:`pixie.catalog._schema.parse_catalog_toml`). Without this
     endpoint, a pixie-tui-bound machine's live env falls into
     interactive mode but immediately fails catalog-load with a
     404, leaving the operator on an "empty catalog" screen when

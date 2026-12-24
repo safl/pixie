@@ -9,8 +9,12 @@ A **catalog entry** is a *pointer* to an image, not the image itself: a
 name plus a `src` URL (`oras://` for a ghcr artifact, `https://` for a
 release asset) and a format (`img.gz`, `img.zst`, `tar.gz`). A fresh
 deploy seeds a curated catalog; you can also **Import** a `catalog.toml`
-URL or **Import full nosi catalog** for the whole upstream set. Nothing
-is downloaded until you hit **Fetch** on a row.
+URL or **Import full nosi catalog** for the whole upstream set. Import
+skips a row that lacks a name, `src` or format, has a `src` that is
+not `oras://`, `http://` or `https://`, has a malformed `sha256`, or
+repeats an earlier row's name. Its message counts these problems and
+names the first two; the `catalog.import.ok` event on the Events page
+lists up to 100. Nothing is downloaded until you hit **Fetch** on a row.
 
 Some entries are **disk images** (bindable — a machine can boot them);
 others are **netboot bundles** (`vmlinuz` + `initrd`) that a disk image

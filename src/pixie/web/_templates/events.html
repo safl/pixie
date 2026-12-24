@@ -126,7 +126,20 @@
                         <span class="text-muted small">-</span>
                         {% endif %}
                     </td>
-                    <td>{{ e.summary or "" }}</td>
+                    <td>
+                        {{ e.summary or "" }}
+                        {% if e.details.problems %}
+                        <details class="small text-muted">
+                            {% set total = e.details.problem_count or e.details.problems | length %}
+                            <summary>{% if total > e.details.problems | length %}first {{ e.details.problems | length }} of {% endif %}{{ total }} problem(s)</summary>
+                            <ul class="mb-0">
+                                {% for problem in e.details.problems %}
+                                <li>{{ problem }}</li>
+                                {% endfor %}
+                            </ul>
+                        </details>
+                        {% endif %}
+                    </td>
                 </tr>
                 {% endfor %}
             </tbody>
