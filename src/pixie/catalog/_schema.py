@@ -27,17 +27,9 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from pixie._util import now_iso
-from pixie.images import is_sha256_hex
+from pixie.images import BINDABLE_FORMATS, is_sha256_hex
 
 _log = logging.getLogger(__name__)
-
-# Formats that pixie can flash to a target disk (via the flash engine
-# in a later PR) and serve over NBD for nbdboot. Netboot bundles carry
-# ``tar.gz`` and land in a different serving path (artifacts, not
-# blobs).
-BINDABLE_FORMATS: frozenset[str] = frozenset(
-    {"img", "img.gz", "img.zst", "img.xz", "img.bz2", "qcow2"}
-)
 
 # Known scalar-string fields on a catalog entry. Anything else in the
 # TOML gets dropped on write (silently); on read it's kept in

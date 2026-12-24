@@ -133,8 +133,9 @@ def default_image_root() -> Path:
 # ships as sidecars for a different consumer (e.g. ``tar.gz`` netboot
 # bundles that pixie's catalog fetcher unpacks into ``artifacts/<sha>/``
 # for the iPXE renderer) are deliberately absent so the operator
-# picker + machine-binding gate exclude them. Kept in one place so a
-# new bindable format is enabled by adding it to ``_EXTENSIONS`` alone.
+# picker + machine-binding gate exclude them. ``CatalogEntry.is_bindable``
+# reads this set, so a row added to ``_EXTENSIONS`` makes the format
+# bindable; flashing it still needs a decoder branch in ``pixie.flash``.
 BINDABLE_FORMATS: frozenset[str] = frozenset(fmt for _, fmt in _EXTENSIONS)
 
 
