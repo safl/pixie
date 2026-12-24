@@ -47,7 +47,6 @@ from pixie.events._kinds import (
     AUTH_LOGIN_FAILED,
     AUTH_LOGIN_SUCCEEDED,
     CATALOG_BLOB_DELETED,
-    CATALOG_ENTRY_ADDED,
     CATALOG_ENTRY_DELETED,
     CATALOG_ENTRY_UPDATED,
     CATALOG_FETCH_STARTED,
@@ -2486,44 +2485,6 @@ def create_app() -> FastAPI:
 
     from pixie._util import now_iso as _now_iso
     from pixie.catalog._fetcher import FetchError
-    from pixie.catalog._schema import CatalogEntry as _Entry
-
-    @app.post("/ui/catalog/add")
-    def ui_catalog_add(
-        request: Request,
-        name: str = Form(...),
-        src: str = Form(...),
-        format: str = Form(...),
-        arch: str = Form(""),
-        description: str = Form(""),
-        netboot_src: str = Form(""),
-        _auth: None = Depends(_require_ui_auth),
-    ) -> RedirectResponse:
-        store = request.app.state.catalog_store
-        if store.get_entry(name):
-            # 303 back to /ui/catalog silently on conflict; UI shows
-            # the row already exists.
-            return RedirectResponse(url="/ui/catalog", status_code=status.HTTP_303_SEE_OTHER)
-        entry = _Entry(
-            name=name.strip(),
-            src=src.strip(),
-            format=format.strip(),
-            arch=arch.strip(),
-            description=description.strip(),
-            netboot_src=netboot_src.strip(),
-            added_at=_now_iso(),
-        )
-        store.upsert(entry)
-        events = getattr(request.app.state, "events_log", None)
-        if events is not None:
-            events.emit(
-                CATALOG_ENTRY_ADDED,
-                subject_kind="entry",
-                subject_id=entry.name,
-                summary=f"{entry.name} ({entry.format})",
-                details={"src": entry.src},
-            )
-        return RedirectResponse(url="/ui/catalog", status_code=status.HTTP_303_SEE_OTHER)
 
     @app.post("/ui/catalog/fetch")
     def ui_catalog_fetch(
