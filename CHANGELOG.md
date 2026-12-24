@@ -16,6 +16,9 @@ operator-facing summary.
 - **`POST /ui/catalog/add`.** No page posted to this form route. Add
   an entry with `POST /catalog/entries`, or through Import on the
   Catalog page.
+- **`make ipxe`.** The target built a custom iPXE that neither the
+  container image nor CI used; the container serves Debian's stock
+  iPXE with an `autoexec.ipxe`.
 
 ### Changed
 

@@ -48,8 +48,6 @@ Makefile: `make build VARIANT=usbboot-pc`.
     (`console=ttyS0,115200`), immediate boot, and pixie branding.
   - `mkarchiso-in-container.sh` - runs `mkarchiso` inside the privileged
     build container (mirror pin + serialized downloads).
-- `auxiliary/` - iPXE embed script + headers consumed by
-  `cijoe/scripts/pixie_ipxe_build.py` (not part of the ISO build).
 
 ## Pipeline
 

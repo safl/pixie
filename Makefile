@@ -21,7 +21,7 @@ MEDIA_TASK := tasks/usbboot-pc.yaml
 
 .PHONY: help \
         deps test lint format format-check typecheck ci wheel \
-        media-deps build live-env-image ipxe test-pxe test-usb-ventoy \
+        media-deps build live-env-image test-pxe test-usb-ventoy \
         clean
 
 help:
@@ -43,7 +43,6 @@ help:
 	@echo "                  -> ~/system_imaging/disk/pixie-<variant>.*"
 	@echo "  live-env-image  build the pixie-live-env disk image (arch-headless"
 	@echo "                  base + pixie CLI/service) nbdbooted by the live-env modes"
-	@echo "  ipxe          build pixie's custom iPXE -> IPXE_OUT/ipxe.efi (default dist/ipxe/)"
 	@echo "  test-pxe      end-to-end PXE bootstrap chain test"
 	@echo "                  (needs podman + QEMU + KVM + dnsmasq; a few min wall clock)"
 	@echo "  test-pxe-nbdboot  end-to-end PXE nbdboot chain test"
@@ -105,15 +104,6 @@ build:
 # Needs qemu-nbd + passwordless sudo + uv + the nbd kernel module.
 live-env-image:
 	cd cijoe && cijoe tasks/live-env-image.yaml --monitor -c configs/live-env-image.toml
-
-# Build pixie's slim iPXE binary (bin-x86_64-efi/ipxe.efi) with the
-# embedded chain-loader baked in. Landed in the container image so a
-# fresh deploy gets the one-bootfile chain guarantee without needing
-# the operator to touch DHCP beyond pointing PXE clients at pixie.
-IPXE_OUT ?= $(CURDIR)/dist/ipxe
-ipxe:
-	python3 cijoe/scripts/pixie_ipxe_build.py --out "$(IPXE_OUT)"
-	@echo "custom ipxe.efi -> $(IPXE_OUT)/ipxe.efi"
 
 # Real-firmware PXE chain test. Brings up pixie in a container +
 # QEMU client + bridge/tap/dnsmasq, asserts every chain marker
