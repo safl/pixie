@@ -1,12 +1,8 @@
-"""Image catalog discovery and inspection.
+"""Image catalog discovery.
 
 Recognises the supported on-disk image formats (``.qcow2``, ``.img``,
-``.img.zst``, ``.img.xz``, ``.img.gz``, ``.img.bz2``), lists them
-under a configured image root, and extracts detail metadata for
-individual images via the appropriate tool (``qemu-img info`` for
-qcow2, ``zstd -l`` / ``xz -l`` / ``gzip -l`` for the corresponding
-compressed raws; bzip2 has no listing tool so .img.bz2 has no
-detail block).
+``.img.zst``, ``.img.xz``, ``.img.gz``, ``.img.bz2``) and lists them
+under a configured image root.
 
 Format-choice rationale: pixie-shipped images all use **gzip** for
 universal flasher / OS / tooling support. The flash code accepts
@@ -37,9 +33,7 @@ not forced on operators with their own pipelines.
 
 from __future__ import annotations
 
-import json
 import os
-import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -310,175 +304,3 @@ def _read_sidecar_sha(image_path: Path) -> str | None:
     if not is_sha256_hex(digest):
         return None
     return digest
-
-
-@dataclass(frozen=True)
-class ImageSource:
-    """One way to obtain an image's bytes.
-
-    Sources are catalog entries: ``kind`` is always ``"manifest"``
-    and ``location`` carries the upstream HTTP(S) or ``oras://`` URL
-    the catalog row's ``src`` field pointed at.
-    """
-
-    kind: str  # "manifest"
-    location: str
-
-    def to_dict(self) -> dict[str, Any]:
-        return {"kind": self.kind, "location": self.location}
-
-
-@dataclass(frozen=True)
-class UnifiedImage:
-    """Image record on the merged listing.
-
-    Two identity fields, distinct on purpose:
-
-    ``ref`` is the **provenance ID** -- ``sha256(canonicalise_src(src))``,
-    a deterministic 64-hex digest of the canonical form of the source URL.
-    Populated for every catalog entry. This is THE value machine
-    bindings target -- a rolling oras tag's ref stays stable across
-    re-pushes, so binding to a tag survives the next rebuild upstream.
-    Always non-empty.
-
-    ``sha256`` is the **observed content hash**. May be None for a
-    rolling manifest entry that has never been pinned. Distinct from
-    ``ref`` -- the same content can land under multiple refs (e.g.
-    operator catalogs the same image under ``oras://a`` and
-    ``http://b``), and the same ref can map to different content
-    over time (rolling tag re-push).
-
-    ``names`` collects every label the image goes by; ``sources``
-    every fetch path. pixie's ``_list_unified_images`` builds
-    these one-per-``WithcacheCatalog`` entry; the merge that
-    produced multi-name entries went with ``merge_with_catalog``.
-    """
-
-    ref: str
-    sha256: str | None
-    names: tuple[str, ...]
-    format: str | None
-    size_bytes: int | None
-    sources: tuple[ImageSource, ...]
-    arch: str | None = None
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "ref": self.ref,
-            "sha256": self.sha256,
-            "names": list(self.names),
-            "format": self.format,
-            "size_bytes": self.size_bytes,
-            "sources": [s.to_dict() for s in self.sources],
-            "arch": self.arch,
-        }
-
-
-def _run_detail_tool(cmd: list[str], *, timeout: float = 30.0) -> tuple[str | None, str | None]:
-    """Run a metadata-listing tool, returning ``(detail, error)``.
-
-    Exactly one element is non-None: ``detail`` is the tool's
-    stripped stdout on success, otherwise ``error`` carries the
-    stderr (or a timeout note). Bounds the call with ``timeout`` so
-    a hung tool (corrupt file, slow network mount) can't wedge an
-    inspect request -- the same defensive shell-out pattern
-    :mod:`pixie.disks` and :mod:`pixie.web._sysconfig` use.
-    """
-    try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=timeout)
-    except subprocess.TimeoutExpired:
-        return None, f"{cmd[0]} timed out after {timeout:g}s"
-    if proc.returncode == 0:
-        return proc.stdout.strip(), None
-    return None, proc.stderr.strip()
-
-
-def _set_detail(info: dict[str, Any], detail: str | None, error: str | None) -> None:
-    """Stash a text ``detail`` block or a ``detail_error`` onto the
-    inspect result, depending on which :func:`_run_detail_tool`
-    returned."""
-    if detail is not None:
-        info["detail"] = detail
-    else:
-        info["detail_error"] = error
-
-
-def inspect_image(path: Path) -> dict[str, Any]:
-    """Return detailed metadata for a single image file.
-
-    Always includes ``path``, ``format``, and ``size_bytes``. Adds a
-    format-specific ``detail`` block when the relevant tool succeeds:
-
-    - ``qcow2`` -> the JSON output of ``qemu-img info --output=json``
-    - ``img.zst`` -> the textual output of ``zstd -l``
-    - ``img.xz`` -> the textual output of ``xz -l``
-    - ``img.gz`` -> the textual output of ``gzip -l``
-    - ``img.bz2`` -> nothing (bzip2 has no listing tool)
-
-    Raises :class:`FileNotFoundError` if the path does not exist, or
-    :class:`IsADirectoryError` if the path is a directory (operator
-    almost certainly meant a file inside; surfacing a "format='',
-    size_bytes=40" record for a directory was misleading).
-    """
-    if not path.exists():
-        raise FileNotFoundError(path)
-    if path.is_dir():
-        raise IsADirectoryError(path)
-
-    fmt = detect_format(path)
-    info: dict[str, Any] = {
-        "path": str(path),
-        "format": fmt,
-        "size_bytes": path.stat().st_size,
-    }
-
-    # Tarballs aren't flashable -- the inspection helper points
-    # the operator at the right next step instead of returning a
-    # blank ``format: ''`` record that looks like a pixie bug.
-    if fmt is None and is_tarball_extension(path.name):
-        info["detail_error"] = (
-            "tarball; not directly flashable -- extract first "
-            f"(e.g. ``tar -xf {path.name}``) and drop the resulting "
-            "``.img`` / ``.qcow2`` onto PIXIE_IMAGES"
-        )
-        return info
-
-    # Any other unrecognised extension: same shape as the tarball
-    # branch, just a generic "this isn't a format pixie knows about"
-    # message listing what IS supported. Without this, an inspect
-    # against e.g. README.md returned a confusing blank record
-    # with format=''.
-    if fmt is None:
-        supported = ", ".join(ext for ext, _ in _EXTENSIONS)
-        info["detail_error"] = (
-            f"unrecognised format for {path.name!r}; supported extensions: {supported}"
-        )
-        return info
-
-    if fmt == "qcow2":
-        detail, error = _run_detail_tool(["qemu-img", "info", "--output=json", str(path)])
-        if detail is not None:
-            # ``qemu-img info`` can exit 0 yet emit non-JSON (truncated
-            # output, an image it half-understood). Treat a decode
-            # failure as a detail error rather than crashing the
-            # inspect request -- mirrors the guarded parse in
-            # ``flash._image_virtual_size``.
-            try:
-                info["detail"] = json.loads(detail)
-            except json.JSONDecodeError as exc:
-                info["detail_error"] = f"qemu-img info returned unparseable JSON: {exc}"
-        else:
-            info["detail_error"] = error
-    elif fmt == "img.zst":
-        detail, error = _run_detail_tool(["zstd", "-l", str(path)])
-        _set_detail(info, detail, error)
-    elif fmt == "img.xz":
-        detail, error = _run_detail_tool(["xz", "-l", str(path)])
-        _set_detail(info, detail, error)
-    elif fmt == "img.gz":
-        detail, error = _run_detail_tool(["gzip", "-l", str(path)])
-        _set_detail(info, detail, error)
-    # img.bz2: no listing tool ships with bzip2; ``detail`` block
-    # is intentionally omitted.
-
-    return info

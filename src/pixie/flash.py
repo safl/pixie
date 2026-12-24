@@ -1836,7 +1836,7 @@ def _probe_run(cmd: list[str], *, timeout: float = 60.0) -> subprocess.Completed
     Callers already treat a failed probe as "unknown" (returning
     ``None`` / ``[]``), so a timeout folds cleanly into that best-
     effort contract. Mirrors the defensive timeouts in
-    :mod:`pixie.disks` and :func:`pixie.images.inspect_image`.
+    :mod:`pixie.disks`.
     """
     try:
         return subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=timeout)
