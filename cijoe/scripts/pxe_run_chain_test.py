@@ -34,15 +34,18 @@ Retargetable: False
 from __future__ import annotations
 
 import errno
+import functools
 import json
 import logging as log
 import shutil
 import subprocess
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from argparse import ArgumentParser
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 PIXIE_HTTP_PORT = 8080
@@ -101,16 +104,15 @@ NOSI_NBDBOOT_BUNDLE_ENTRY_NAME = NOSI_TUI_ENTRY_NAME
 
 # The consolidated ``live-env-modes`` chain nbdboots the pixie-live-env
 # image (arch-headless base + injected pixie CLI) for the pixie-inventory
-# / -tui / -flash-* boot modes. It uses the entries pixie ALREADY seeds
-# from its bundled catalog (PIXIE_SEED_CATALOG defaults on) rather than
-# adding its own -- adding a second entry with the same arch-headless
-# netboot bundle src would make ``get_entry_by_src`` (the netboot_src
-# pairing key) ambiguous and resolve the render to the unfetched seeded
-# twin. So: fetch the seeded entries by name, then select the image.
-# The seeded ``pixie-live-env`` src is releases/latest, so this tracks
-# the current release's image (fine -- the modes are what's under test).
+# / -tui / -flash-* boot modes, through the two entries pixie seeds from
+# its bundled catalog. The seeded image src is the latest release asset;
+# ``[test.pxe] live_env_image_dir`` replaces it with the image that
+# ``make live-env-image`` wrote to that directory.
 PIXIE_LIVE_ENV_IMAGE_ENTRY = "pixie-live-env"
 PIXIE_LIVE_ENV_BUNDLE_ENTRY = "nosi arch-headless netboot bundle"
+# Basenames ``cijoe/scripts/live_env_image.py`` publishes.
+LIVE_ENV_IMAGE_FILE = "pixie-live-env-x86_64.img.gz"
+LIVE_ENV_CONTENT_SHA_FILE = "pixie-live-env-x86_64.content-sha256"
 # Bigger backing store than the other tests (which use 8 GiB and
 # never populate more than ~64 KiB) so the real debian-13-headless
 # image can dd into it without hitting qcow2 grow-and-write errors
@@ -857,21 +859,118 @@ def _set_live_env_image_sha(seed_base: str, cookie: str, sha: str) -> int:
     return 0
 
 
+class _QuietFileHandler(SimpleHTTPRequestHandler):
+    """Serves one directory without a stderr line per request."""
+
+    def log_message(self, *args) -> None:
+        del args
+
+
+def _serve_dir(directory: Path) -> ThreadingHTTPServer:
+    """Serve ``directory`` over HTTP on an ephemeral 127.0.0.1 port from
+    a daemon thread. The pixie container runs with ``--network=host``,
+    so its fetcher reaches this server at the same address. The server
+    ignores ``Range``."""
+    handler = functools.partial(_QuietFileHandler, directory=str(directory))
+    server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server
+
+
+def _local_live_env_image(image_dir: str) -> tuple[Path, str]:
+    """Return the directory holding ``LIVE_ENV_IMAGE_FILE`` and the raw
+    image sha from its ``LIVE_ENV_CONTENT_SHA_FILE`` sidecar. Raises
+    ``FileNotFoundError`` when either file is missing and ``ValueError``
+    when the sidecar does not hold a sha256."""
+    directory = Path(image_dir).expanduser()
+    for name in (LIVE_ENV_IMAGE_FILE, LIVE_ENV_CONTENT_SHA_FILE):
+        if not (directory / name).is_file():
+            raise FileNotFoundError(f"{directory / name} does not exist")
+    sha = (directory / LIVE_ENV_CONTENT_SHA_FILE).read_text(encoding="utf-8").strip()
+    if len(sha) != 64 or any(c not in "0123456789abcdef" for c in sha):
+        raise ValueError(
+            f"{directory / LIVE_ENV_CONTENT_SHA_FILE} holds {sha[:80]!r}, not a sha256"
+        )
+    return directory, sha
+
+
+def _replace_entry_src(seed_base: str, cookie: str, name: str, src: str) -> int:
+    """Delete catalog entry ``name`` and add it again with ``src``,
+    keeping its format, arch, description and netboot_src. Returns 0
+    or an errno (logged)."""
+    try:
+        with urllib.request.urlopen(f"{seed_base}/catalog", timeout=10) as resp:
+            entries = json.loads(resp.read()).get("entries", [])
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        log.error(f"GET /catalog: {exc}")
+        return errno.EPROTO
+    old = next((e for e in entries if e.get("name") == name), None)
+    if old is None:
+        log.error(f"catalog has no entry {name!r} to repoint at {src}")
+        return errno.ENOENT
+    keep = ("name", "format", "arch", "description", "netboot_src")
+    body = {key: old.get(key, "") for key in keep}
+    body["src"] = src
+    requests = (
+        ("DELETE", f"/catalog/entries?name={urllib.parse.quote(name, safe='')}", None, 204),
+        ("POST", "/catalog/entries", json.dumps(body).encode("utf-8"), 201),
+    )
+    for method, path, data, expected in requests:
+        req = urllib.request.Request(
+            f"{seed_base}{path}",
+            data=data,
+            method=method,
+            headers={"Content-Type": "application/json", "Cookie": cookie},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                if resp.status != expected:
+                    log.error(f"{method} {path} returned {resp.status}")
+                    return errno.EPROTO
+        except urllib.error.HTTPError as exc:
+            log.error(f"{method} {path}: HTTP {exc.code}")
+            return errno.EPROTO
+    log.info(f"catalog entry {name!r} now has src {src}")
+    return 0
+
+
 def _seed_live_env_image(seed_base: str, admin_password: str, cfg) -> int:
     """Fetch the seeded pixie-live-env disk image + its arch-headless
     netboot bundle, wait for their content shas, then set
     ``live_env.image_sha`` so the pixie-inventory / -tui / -flash-* boot
     modes nbdboot this image. Returns 0 or an errno (logged).
 
-    Uses the entries pixie seeds from its bundled catalog (they are the
-    sole holders of their srcs, so the render's netboot_src pairing is
-    unambiguous -- adding a second entry with the same arch-headless
-    bundle src would make ``get_entry_by_src`` resolve to the unfetched
-    twin and the plan degrade to unavailable). Run ONCE for the
+    With ``live_env_image_dir`` set, the image entry's src is replaced
+    by a local HTTP URL for the image built into that directory, and the
+    fetched content sha must equal the build's sidecar. Without it, the
+    entry keeps the latest release asset as its src. Run ONCE for the
     consolidated chain; the per-submode bind/verify reuse the same
     booted image. The machine bind is left to the submode."""
     image_entry = str(cfg.get("live_env_image_entry", PIXIE_LIVE_ENV_IMAGE_ENTRY))
     bundle_entry = str(cfg.get("live_env_bundle_entry", PIXIE_LIVE_ENV_BUNDLE_ENTRY))
+    image_dir = str(cfg.get("live_env_image_dir", "")).strip()
+
+    built_sha = ""
+    server: ThreadingHTTPServer | None = None
+    if image_dir:
+        try:
+            directory, built_sha = _local_live_env_image(image_dir)
+        except (OSError, ValueError) as exc:
+            log.error(
+                f"live_env_image_dir: {exc}; run `make live-env-image`, or set "
+                'live_env_image_dir = "" to boot the latest release\'s image'
+            )
+            return errno.ENOENT
+        mtime = time.strftime(
+            "%Y-%m-%d %H:%M:%S",
+            time.localtime((directory / LIVE_ENV_IMAGE_FILE).stat().st_mtime),
+        )
+        log.info(f"Booting {directory / LIVE_ENV_IMAGE_FILE} (mtime {mtime}), sha {built_sha}")
+    else:
+        log.warning(
+            "[test.pxe] live_env_image_dir is unset: booting the latest pixie "
+            "release's pixie-live-env image, not one built from this checkout"
+        )
 
     try:
         cookie = _login(seed_base, admin_password)
@@ -887,22 +986,38 @@ def _seed_live_env_image(seed_base: str, admin_password: str, cfg) -> int:
             )
             return errno.ENOENT
 
-    if err := _fetch_entry(seed_base, cookie, bundle_entry):
-        return err
-    if err := _fetch_entry(seed_base, cookie, image_entry):
-        return err
-
-    log.info(
-        f"Waiting up to {FETCH_TIMEOUT_ORAS}s for the pixie-live-env image "
-        "(https release asset) + arch netboot bundle (oras) to fetch"
-    )
     try:
-        _wait_content_sha(seed_base, bundle_entry, timeout=FETCH_TIMEOUT_ORAS)
-        image_sha = _wait_content_sha(seed_base, image_entry, timeout=FETCH_TIMEOUT_ORAS)
-    except TimeoutError as exc:
-        log.error(str(exc))
-        return errno.ETIMEDOUT
+        if built_sha:
+            server = _serve_dir(directory)
+            src = f"http://127.0.0.1:{server.server_address[1]}/{LIVE_ENV_IMAGE_FILE}"
+            if err := _replace_entry_src(seed_base, cookie, image_entry, src):
+                return err
+        if err := _fetch_entry(seed_base, cookie, bundle_entry):
+            return err
+        if err := _fetch_entry(seed_base, cookie, image_entry):
+            return err
 
+        log.info(
+            f"Waiting up to {FETCH_TIMEOUT_ORAS}s for the pixie-live-env image "
+            "+ arch netboot bundle (oras) to fetch"
+        )
+        try:
+            _wait_content_sha(seed_base, bundle_entry, timeout=FETCH_TIMEOUT_ORAS)
+            image_sha = _wait_content_sha(seed_base, image_entry, timeout=FETCH_TIMEOUT_ORAS)
+        except TimeoutError as exc:
+            log.error(str(exc))
+            return errno.ETIMEDOUT
+    finally:
+        if server is not None:
+            server.shutdown()
+            server.server_close()
+
+    if built_sha and image_sha != built_sha:
+        log.error(
+            f"{image_entry!r} fetched with content sha {image_sha}, but the "
+            f"build's {LIVE_ENV_CONTENT_SHA_FILE} holds {built_sha}"
+        )
+        return errno.EPROTO
     return _set_live_env_image_sha(seed_base, cookie, image_sha)
 
 

@@ -9,8 +9,9 @@
 # Pre-conditions:
 # - podman, qemu-system-x86_64, dnsmasq, ipxe (NBPs under /usr/lib/ipxe),
 #   iproute2 on PATH; passwordless sudo (bridge/tap/dnsmasq); KVM.
-# - Internet access from the runner to github.com/safl/pixie releases
-#   (the pixie-live-env img.gz) + ghcr.io (the arch-headless netboot
+# - A pixie-live-env image in live_env_image_dir below, from
+#   `make live-env-image` or the pixie-live-env-image-x86_64 CI artifact.
+# - Internet access from the runner to ghcr.io (the arch-headless netboot
 #   bundle + the nosi flash target image).
 
 [pixie]
@@ -32,6 +33,12 @@ admin_password = "test-admin-pw"
 # Client VM firmware: "bios" (SeaBIOS + NIC option ROM) or "uefi" (OVMF).
 client_firmware = "bios"
 client_mac = "52:54:00:11:22:66"
+
+# Directory holding pixie-live-env-x86_64.img.gz and its .content-sha256
+# sidecar. The test serves the image from 127.0.0.1 in place of the
+# seeded entry's release URL and checks the fetched sha against the
+# sidecar. Set to "" to boot the latest release's image instead.
+live_env_image_dir = "{{ local.env.HOME }}/system_imaging/disk"
 
 # QEMU virtio-blk serial the pixie-flash-once submode flashes onto
 # (matches the hardcoded PIXIETEST device in _start_client_vm).
