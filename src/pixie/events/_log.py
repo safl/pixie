@@ -11,19 +11,15 @@ All time in ISO-8601 UTC (``now_iso`` from the shared util).
 
 from __future__ import annotations
 
-import contextlib
 import json
 import sqlite3
-import threading
-from collections.abc import Generator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from pixie._db import WRITE_LOCK, connect
 from pixie._util import now_iso
 from pixie.events._kinds import ERROR_KINDS, KNOWN_EVENT_KINDS
-
-_DB_WRITE_LOCK = threading.Lock()
 
 
 class UnknownEventKind(ValueError):
@@ -90,19 +86,8 @@ class EventsLog:
         self._ensure_schema()
 
     def _ensure_schema(self) -> None:
-        with self._conn() as conn:
+        with connect(self.db_path) as conn:
             conn.executescript(_SCHEMA)
-
-    @contextlib.contextmanager
-    def _conn(self) -> Generator[sqlite3.Connection]:
-        conn = sqlite3.connect(str(self.db_path))
-        conn.execute("PRAGMA busy_timeout = 5000")  # wait out a concurrent writer, don't error
-        conn.row_factory = sqlite3.Row
-        try:
-            yield conn
-            conn.commit()
-        finally:
-            conn.close()
 
     def emit(
         self,
@@ -138,7 +123,7 @@ class EventsLog:
             summary=summary,
             details=details or {},
         )
-        with _DB_WRITE_LOCK, self._conn() as conn:
+        with WRITE_LOCK, connect(self.db_path) as conn:
             cur = conn.execute(
                 "INSERT INTO events (ts, kind, subject_kind, subject_id, summary, details_json) "
                 "VALUES (?, ?, ?, ?, ?, ?)",
@@ -159,7 +144,7 @@ class EventsLog:
         the operator-facing 'clear log' action. The caller is expected
         to emit an :data:`~pixie.events._kinds.EVENTS_CLEARED` marker
         immediately after so the reset itself stays on the record."""
-        with _DB_WRITE_LOCK, self._conn() as conn:
+        with WRITE_LOCK, connect(self.db_path) as conn:
             cur = conn.execute("DELETE FROM events")
             return cur.rowcount if cur.rowcount is not None else 0
 
@@ -176,7 +161,7 @@ class EventsLog:
         POSTs land here rather than as their own kinds).
         ``last_ts`` -- newest event's ``ts`` (ISO string, empty
         when the table is empty)."""
-        with self._conn() as conn:
+        with connect(self.db_path) as conn:
             row = conn.execute("SELECT COUNT(*) AS n, MAX(ts) AS last_ts FROM events").fetchone()
             total = int(row["n"] or 0)
             last_ts = row["last_ts"] or ""
@@ -240,7 +225,7 @@ class EventsLog:
             sql += " WHERE " + " AND ".join(clauses)
         sql += " ORDER BY id DESC LIMIT ?"
         params.append(max(1, min(limit, 1000)))
-        with self._conn() as conn:
+        with connect(self.db_path) as conn:
             rows = conn.execute(sql, params).fetchall()
         return [_row(r) for r in rows]
 

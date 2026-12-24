@@ -16,16 +16,12 @@ particular content_sha256, not a memoisation of an origin URL.
 
 from __future__ import annotations
 
-import contextlib
 import sqlite3
-import threading
-from collections.abc import Generator
 from pathlib import Path
 
+from pixie._db import WRITE_LOCK, connect
 from pixie._util import now_iso
 from pixie.catalog._schema import CatalogEntry
-
-_DB_WRITE_LOCK = threading.Lock()
 
 # SQLite schema. Migrations land as ``CREATE TABLE IF NOT EXISTS`` at
 # ``open_store`` time. Pre-1.0: if a schema change is required and
@@ -77,29 +73,18 @@ class CatalogStore:
     # ---------- schema init ---------------------------------------
 
     def _ensure_schema(self) -> None:
-        with self._conn() as conn:
+        with connect(self.db_path) as conn:
             conn.executescript(_SCHEMA)
-
-    @contextlib.contextmanager
-    def _conn(self) -> Generator[sqlite3.Connection]:
-        conn = sqlite3.connect(str(self.db_path))
-        conn.execute("PRAGMA busy_timeout = 5000")  # wait out a concurrent writer, don't error
-        conn.row_factory = sqlite3.Row
-        try:
-            yield conn
-            conn.commit()
-        finally:
-            conn.close()
 
     # ---------- entry CRUD ----------------------------------------
 
     def list_entries(self) -> list[CatalogEntry]:
-        with self._conn() as conn:
+        with connect(self.db_path) as conn:
             rows = conn.execute("SELECT * FROM catalog_entries ORDER BY LOWER(name)").fetchall()
         return [_row_to_entry(r) for r in rows]
 
     def get_entry(self, name: str) -> CatalogEntry | None:
-        with self._conn() as conn:
+        with connect(self.db_path) as conn:
             row = conn.execute("SELECT * FROM catalog_entries WHERE name = ?", (name,)).fetchone()
         return _row_to_entry(row) if row else None
 
@@ -108,7 +93,7 @@ class CatalogStore:
         for ``netboot_src`` cross-reference: pixie resolves a
         disk-image entry's netboot bundle by matching src, never by
         name."""
-        with self._conn() as conn:
+        with connect(self.db_path) as conn:
             row = conn.execute("SELECT * FROM catalog_entries WHERE src = ?", (src,)).fetchone()
         return _row_to_entry(row) if row else None
 
@@ -118,7 +103,7 @@ class CatalogStore:
         is cheap at catalog sizes."""
         import json as _json
 
-        with _DB_WRITE_LOCK, self._conn() as conn:
+        with WRITE_LOCK, connect(self.db_path) as conn:
             conn.execute(
                 """
                 INSERT OR REPLACE INTO catalog_entries (
@@ -147,7 +132,7 @@ class CatalogStore:
         Blob + artifact bytes are NOT deleted here; they may be shared
         by other entries with the same content_sha256. GC (refcount
         walk) lives on a caller in the routes layer."""
-        with _DB_WRITE_LOCK, self._conn() as conn:
+        with WRITE_LOCK, connect(self.db_path) as conn:
             cur = conn.execute("DELETE FROM catalog_entries WHERE name = ?", (name,))
             return cur.rowcount > 0
 
@@ -157,7 +142,7 @@ class CatalogStore:
         row itself. Used by the "delete blob but keep the entry"
         path so a subsequent Fetch re-runs the pipeline instead of
         needing the operator to re-Import the URL."""
-        with _DB_WRITE_LOCK, self._conn() as conn:
+        with WRITE_LOCK, connect(self.db_path) as conn:
             conn.execute(
                 """
                 UPDATE catalog_entries
@@ -178,7 +163,7 @@ class CatalogStore:
         Failure (no matching row) is silent because the fetch pipeline
         may race with a concurrent delete; the fetched blob is
         content-addressed so it's not orphaned in a bad way."""
-        with _DB_WRITE_LOCK, self._conn() as conn:
+        with WRITE_LOCK, connect(self.db_path) as conn:
             conn.execute(
                 """
                 UPDATE catalog_entries
@@ -204,7 +189,7 @@ class CatalogStore:
     def content_shas_in_use(self) -> set[str]:
         """The union of content_sha256 values referenced by any
         catalog row. Used to compute GC candidates."""
-        with self._conn() as conn:
+        with connect(self.db_path) as conn:
             rows = conn.execute(
                 "SELECT DISTINCT content_sha256 FROM catalog_entries WHERE content_sha256 != ''"
             ).fetchall()

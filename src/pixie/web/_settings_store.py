@@ -16,23 +16,14 @@ compose-file deploy pins behaviour deterministically.
 
 from __future__ import annotations
 
-import contextlib
 import os
 import re
-import sqlite3
-import threading
-from collections.abc import Generator
 from datetime import UTC, datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from pixie._db import WRITE_LOCK, connect
 from pixie.images import is_sha256_hex
-
-# Serialise writes to the shared state.db, matching the sibling stores
-# (machines/_store.py, exports/_store.py, events/_log.py). busy_timeout
-# already stops a concurrent writer from erroring; the lock also keeps
-# two settings writes from interleaving.
-_DB_WRITE_LOCK = threading.Lock()
 
 # One shared table for every future key -> value. ``updated_at`` is
 # free debugging telemetry; the Settings page shows it next to each
@@ -111,32 +102,21 @@ class SettingsStore:
         self._ensure_schema()
 
     def _ensure_schema(self) -> None:
-        with self._conn() as conn:
+        with connect(self.db_path) as conn:
             conn.executescript(_SCHEMA)
-
-    @contextlib.contextmanager
-    def _conn(self) -> Generator[sqlite3.Connection]:
-        conn = sqlite3.connect(str(self.db_path))
-        conn.execute("PRAGMA busy_timeout = 5000")  # wait out a concurrent writer, don't error
-        conn.row_factory = sqlite3.Row
-        try:
-            yield conn
-            conn.commit()
-        finally:
-            conn.close()
 
     def get(self, key: str) -> str | None:
         """Return the stored override for ``key``, or ``None`` if
         unset. Does NOT fall through to env / default; use the
         ``resolve_*`` helpers for that."""
-        with self._conn() as conn:
+        with connect(self.db_path) as conn:
             row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
         return None if row is None else str(row["value"])
 
     def set_value(self, key: str, value: str) -> None:
         """Upsert ``key`` = ``value``."""
         now = datetime.now(UTC).isoformat()
-        with _DB_WRITE_LOCK, self._conn() as conn:
+        with WRITE_LOCK, connect(self.db_path) as conn:
             conn.execute(
                 """
                 INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)
@@ -148,12 +128,12 @@ class SettingsStore:
 
     def clear(self, key: str) -> None:
         """Remove any override for ``key`` (revert to env / default)."""
-        with _DB_WRITE_LOCK, self._conn() as conn:
+        with WRITE_LOCK, connect(self.db_path) as conn:
             conn.execute("DELETE FROM settings WHERE key = ?", (key,))
 
     def updated_at(self, key: str) -> str | None:
         """When ``key``'s override was last written, or ``None``."""
-        with self._conn() as conn:
+        with connect(self.db_path) as conn:
             row = conn.execute("SELECT updated_at FROM settings WHERE key = ?", (key,)).fetchone()
         return None if row is None else str(row["updated_at"])
 
