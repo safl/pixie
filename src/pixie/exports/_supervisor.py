@@ -130,7 +130,7 @@ class NbdServer:
         """Spawn qemu-nbd for ``name`` serving ``qcow2_path``.
         Idempotent per name. Uses the same ``_procs``/`_ports``
         bookkeeping as the nbdkit spawn so ``terminate`` /
-        ``running_exports`` work uniformly across both backends.
+        ``port_for`` work uniformly across both backends.
 
         qemu-nbd is used instead of nbdkit for persistent overlays
         because it speaks qcow2 natively (with backing_file
@@ -331,29 +331,11 @@ class NbdServer:
         with self._lock:
             return self._terminate_locked(name)
 
-    def reload(self, desired: dict[str, Path]) -> None:
-        """Diff-sync against ``desired``: spawn every name we're not
-        already serving, kill every running export that dropped out of
-        the map. Order-independent."""
-        with self._lock:
-            # Kill dropped
-            for name in list(self._procs):
-                if name not in desired:
-                    self._terminate_locked(name)
-            # Spawn desired
-            for name, path in desired.items():
-                self._spawn_locked(name, path)
-
     def stop(self) -> None:
         """Kill every running nbdkit. Called on app shutdown."""
         with self._lock:
             for name in list(self._procs):
                 self._terminate_locked(name)
-
-    def is_running(self, name: str) -> bool:
-        with self._lock:
-            proc = self._procs.get(name)
-            return proc is not None and proc.poll() is None
 
     def port_for(self, name: str) -> int | None:
         """The port ``name`` is served on, or None when its process is not
@@ -363,11 +345,6 @@ class NbdServer:
             if proc is None or proc.poll() is not None:
                 return None
             return self._ports.get(name)
-
-    def running_exports(self) -> dict[str, int]:
-        """Snapshot of currently-running exports and their ports."""
-        with self._lock:
-            return {n: p for n, p in self._ports.items() if self._procs[n].poll() is None}
 
     # ---------- internals -------------------------------------------
 
