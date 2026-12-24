@@ -1,4 +1,4 @@
-"""pixie catalog manifest: TOML parser + URL canonicalisation.
+"""pixie catalog manifest for the TUI: loading + URL canonicalisation.
 
 A catalog manifest (TOML) lists named images with upstream ``src``
 URLs and (optional) pinned ``sha256`` digests:
@@ -13,31 +13,28 @@ URLs and (optional) pinned ``sha256`` digests:
     sha256 = "abc123..."
     format = "img.zst"
 
-pixie holds no image bytes. The live env fetches each ``src``
-directly; this module is the schema parser + URL canonicaliser.
-``image_ref_for_src`` produces the stable provenance id
-machine bindings target -- pure math over the canonical URL.
+This module fetches a manifest from a path or URL, parses it with
+:func:`pixie.catalog._schema.parse_catalog_toml` (the server's
+parser), and canonicalises ``src`` URLs. ``image_ref_for_src``
+produces the stable provenance id machine bindings target -- pure
+math over the canonical URL.
 
-Module is stdlib-only -- ``tomllib`` is in Python 3.11+ stdlib,
-``hashlib`` / ``urllib`` are too.
+Module is stdlib-only, as is :mod:`pixie.catalog._schema`, so the
+live env needs no server dependencies to load a catalog.
 """
 
 from __future__ import annotations
 
 import hashlib
-import tomllib
 import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Self
 
 from pixie import images as _images
-
-# Manifest schema version this implementation understands.
-SCHEMA_VERSION = 1
+from pixie.catalog._schema import parse_catalog_toml
 
 
 class CatalogError(Exception):
@@ -54,13 +51,6 @@ class CatalogError(Exception):
 @dataclass(frozen=True)
 class CatalogEntry:
     """One image declared in a manifest.
-
-    ``format`` defaults to whatever ``pixie.images.detect_format``
-    returns for ``name`` -- so a manifest entry named
-    ``foo.img.zst`` doesn't need to repeat ``format = "img.zst"``.
-    Operators can still set it explicitly to disambiguate or to
-    name a format detection wouldn't infer (e.g. extension-less
-    files served from a CDN).
 
     ``sha256`` is optional in the schema. ``pixie --catalog``
     (portable catalog: display + flash from src) flashes from
@@ -107,66 +97,16 @@ class CatalogEntry:
         """
         return image_ref_for_src(self.src)
 
-    @classmethod
-    def from_dict(cls, raw: dict[str, Any]) -> Self:
-        for required in ("name", "src"):
-            if required not in raw:
-                raise CatalogError(
-                    f"catalog entry missing required field: {required!r} (entry: {raw!r})"
-                )
-        src = str(raw["src"])
-        sha: str | None = None
-        if "sha256" in raw and raw["sha256"] is not None:
-            sha = str(raw["sha256"]).strip().lower()
-            if not _images.is_sha256_hex(sha):
-                raise CatalogError(
-                    f"catalog entry {raw['name']!r}: sha256 must be a 64-char "
-                    f"lower-case hex string, got {sha!r}"
-                )
-        # Trust-but-verify: if the inbound dict carries a ``ref``
-        # field, recompute it from ``src`` and reject on mismatch.
-        # Catches drift between a producer's canonicalisation and
-        # ours, and prevents a malformed import from binding
-        # machines to bytes the operator didn't intend. Bare-text
-        # ``ref`` is normalised to lower-case hex like ``sha256``.
-        if "ref" in raw and raw["ref"] is not None:
-            supplied_ref = str(raw["ref"]).strip().lower()
-            try:
-                expected_ref = image_ref_for_src(src)
-            except ValueError as exc:
-                raise CatalogError(
-                    f"catalog entry {raw['name']!r}: cannot verify ``ref`` "
-                    f"because ``src`` is malformed: {exc}"
-                ) from exc
-            if supplied_ref != expected_ref:
-                raise CatalogError(
-                    f"catalog entry {raw['name']!r}: ``ref`` mismatch: "
-                    f"supplied {supplied_ref!r} but image_ref_for_src(src) "
-                    f"= {expected_ref!r}. The ref must equal "
-                    f"sha256(canonicalise_src(src)); either the producer's "
-                    f"canonicalisation differs from ours or the entry was "
-                    f"tampered with."
-                )
-        name = str(raw["name"])
-        return cls(
-            name=name,
-            src=src,
-            sha256=sha,
-            format=raw.get("format") or _images.detect_format(Path(name)),
-            size_bytes=int(raw["size_bytes"]) if raw.get("size_bytes") is not None else None,
-            description=raw.get("description"),
-            arch=raw.get("arch") or _images.detect_arch_from_name(name),
-        )
-
 
 @dataclass(frozen=True)
 class Catalog:
     """Parsed manifest. Wraps the entry list with a few lookup
-    helpers; otherwise just a typed container.
+    helpers; ``problems`` lists what the parser reported (dropped
+    rows, an unknown version, an unresolved ``netboot_ref``).
     """
 
-    version: int
     entries: tuple[CatalogEntry, ...] = field(default_factory=tuple)
+    problems: tuple[str, ...] = ()
 
     def by_name(self, name: str) -> CatalogEntry | None:
         for entry in self.entries:
@@ -182,62 +122,33 @@ class Catalog:
 
 
 def load_bytes(raw_bytes: bytes, *, source: str = "<bytes>") -> Catalog:
-    """Parse a TOML manifest from an in-memory bytes buffer.
+    """Parse a TOML manifest from an in-memory bytes buffer through
+    :func:`pixie.catalog._schema.parse_catalog_toml`, the parser the
+    server uses, so the TUI and the server accept the same rows.
 
-    Used by ``pixie.tui``'s ``--catalog`` fetcher when the catalog
-    comes from HTTP / ORAS rather than a local path. ``source`` is
-    a label for error messages (a URL, a label like ``<http>``);
-    the bytes themselves carry no provenance.
+    ``source`` labels error messages. Raises :class:`CatalogError` when
+    the bytes are not UTF-8 TOML; rows the parser drops are listed in
+    :attr:`Catalog.problems`. ``arch`` falls back to
+    :func:`pixie.images.detect_arch_from_name` for display.
     """
+    problems: list[str] = []
     try:
-        raw = tomllib.loads(raw_bytes.decode("utf-8"))
-    except (tomllib.TOMLDecodeError, UnicodeDecodeError) as exc:
+        rows = parse_catalog_toml(raw_bytes, problems=problems)
+    except ValueError as exc:
         raise CatalogError(f"catalog at {source} is not valid TOML: {exc}") from exc
-
-    version = raw.get("version")
-    if version != SCHEMA_VERSION:
-        raise CatalogError(
-            f"catalog at {source}: version={version!r}, "
-            f"this pixie understands version={SCHEMA_VERSION}"
+    entries = tuple(
+        CatalogEntry(
+            name=row.name,
+            src=row.src,
+            sha256=row.content_sha256 or None,
+            format=row.format,
+            size_bytes=row.size_bytes or None,
+            description=row.description or None,
+            arch=row.arch or _images.detect_arch_from_name(row.name),
         )
-
-    images_raw = raw.get("images", [])
-    if not isinstance(images_raw, list):
-        raise CatalogError(
-            f"catalog at {source}: ``images`` must be an array of tables, "
-            f"got {type(images_raw).__name__}"
-        )
-
-    entries: list[CatalogEntry] = []
-    seen_names: set[str] = set()
-    for raw_entry in images_raw:
-        if not isinstance(raw_entry, dict):
-            raise CatalogError(
-                f"catalog at {source}: ``images`` entry must be a table, "
-                f"got {type(raw_entry).__name__}"
-            )
-        entry = CatalogEntry.from_dict(raw_entry)
-        if entry.name in seen_names:
-            raise CatalogError(f"catalog at {source}: duplicate image name {entry.name!r}")
-        # Contract: a catalog manifest is a PUBLISHABLE artifact -- pixie
-        # serves one, the GitHub release publishes one, an operator points
-        # ``pixie --catalog`` at one. ``file://`` srcs are meaningless to any
-        # receiver other than the publisher's host (the path's gone the
-        # moment you copy the file elsewhere), so they cannot appear in a
-        # parsed catalog. Local files live in the image-root and are
-        # discovered separately (``images.list_images``); they never make
-        # it into a manifest.
-        if entry.src.startswith("file://"):
-            raise CatalogError(
-                f"catalog at {source}: entry {entry.name!r} has ``file://`` src "
-                f"({entry.src!r}); catalog manifests carry only remote sources "
-                f"(oras:// / http:// / https://) so the file is meaningful to a "
-                f"receiver. Local files belong in the image-root, not a manifest."
-            )
-        seen_names.add(entry.name)
-        entries.append(entry)
-
-    return Catalog(version=version, entries=tuple(entries))
+        for row in rows
+    )
+    return Catalog(entries=entries, problems=tuple(problems))
 
 
 # Cap for ``fetch_bytes`` over http(s) and oras. 4 MiB is roomy for

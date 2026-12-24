@@ -22,6 +22,21 @@ operator-facing summary.
 
 ### Changed
 
+- **The live-env wizard and the server read catalog.toml with one
+  parser.** It drops a row that lacks a name, `src` or format, has a
+  `src` that is not `oras://`, `http://` or `https://`, has a `sha256`
+  that is not 64 hex digits, or repeats an earlier row's name, and loads
+  the rest. It also reports a document with no `[[images]]` rows, a
+  `version` other than 1, and a `netboot_ref` that names no entry. The
+  wizard (`pixie --catalog`) used to reject the whole catalog for a bad
+  row or another version, and inferred a missing format from the row's
+  name; it now lists the reports on the image-pick screen, ten at most.
+  Import on the Catalog page shows a warning that counts the reports and
+  names the first two; the `catalog.import.ok` event carries up to 100
+  in `details.problems` and the total in `details.problem_count`, and
+  the Events page lists them under the event. Before, Import kept rows
+  with any other src or a malformed `sha256`, and of two rows with one
+  name the second replaced the first; now the first is kept.
 - **CI boots the pixie-live-env image built in the same run.** The
   live-env modes chain test (pixie-inventory, pixie-tui,
   pixie-flash-once) fetched the latest release's image, so a regression

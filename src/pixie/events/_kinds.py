@@ -68,8 +68,12 @@ confirmed through the in-use warning banner."""
 
 CATALOG_IMPORT_OK = "catalog.import.ok"
 """POST /ui/catalog/import fetched a catalog.toml and upserted every
-entry. ``details.url`` + ``details.count`` + ``details.new``
-summarise the result; no per-entry event fires."""
+entry it kept, or the first start seeded the bundled catalog
+(``details.source = "bundled"``). ``details.url`` + ``details.count``
++ ``details.new`` summarise an import, ``details.problems`` lists up to
+100 of the parser's reports, such as the reason for each dropped row,
+and ``details.problem_count`` counts them all; no per-entry event
+fires."""
 
 CATALOG_IMPORT_FAILED = "catalog.import.failed"
 """POST /ui/catalog/import could not reach the URL or parse the TOML.

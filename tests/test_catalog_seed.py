@@ -122,6 +122,26 @@ def test_seed_does_not_pollute_existing_catalog(
     assert app.state.settings_store.get(CATALOG_SEEDED_KEY) == "1"
 
 
+def test_seed_event_lists_the_parser_problems(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import pixie.catalog
+
+    body = (
+        b'version = 1\n[[images]]\nname = "a"\nsrc = "https://e/a"\nformat = "img"\n'
+        b'[[images]]\nname = "b"\nsrc = "file:///b"\nformat = "img"\n'
+    )
+    monkeypatch.setattr(pixie.catalog, "bundled_catalog_bytes", lambda: body)
+
+    app = _build_app(monkeypatch, tmp_path, seed="1")
+
+    assert [e.name for e in app.state.catalog_store.list_entries()] == ["a"]
+    (event,) = [e for e in app.state.events_log.list() if e.kind == "catalog.import.ok"]
+    assert event.details["problems"] == [
+        "dropped 'b': src 'file:///b' is not oras://, http:// or https://"
+    ]
+
+
 # ---------- the import form defaults to pixie's catalog --------------
 
 

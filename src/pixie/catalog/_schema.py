@@ -15,7 +15,8 @@ of this shape unpack into
 
 Cross-references between the two shapes are by URL (``netboot_src``),
 NOT by name. The name-based ``netboot_ref`` field that older nosi
-tags shipped is accepted on read with a warning + dropped on write.
+tags shipped is resolved on read to the named sibling's ``src`` and
+is not written back.
 """
 
 from __future__ import annotations
@@ -26,6 +27,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from pixie._util import now_iso
+from pixie.images import is_sha256_hex
 
 _log = logging.getLogger(__name__)
 
@@ -130,25 +132,69 @@ class CatalogEntry:
         return out
 
 
-def parse_catalog_toml(raw: bytes | str) -> list[CatalogEntry]:
+# Schemes a catalog reader can fetch: the server's fetcher and the
+# live env's flash both accept these, in lower case only, and nothing
+# else.
+_FETCHABLE_SCHEMES = ("oras://", "http://", "https://")
+
+
+def _clip(value: str, limit: int = 80) -> str:
+    """``repr`` of ``value``, cut to ``limit`` characters, for a problem
+    string that may be shown on a tty or in a cookie-backed banner."""
+    return repr(value if len(value) <= limit else value[:limit] + "...")
+
+
+def parse_catalog_toml(
+    raw: bytes | str, *, problems: list[str] | None = None
+) -> list[CatalogEntry]:
     """Parse a nosi-shaped ``catalog.toml`` into ``CatalogEntry``
-    objects. Skips rows that lack the required (``name``, ``src``,
-    ``format``) triad.
+    objects. The server's seed and Import and the live-env TUI all read
+    catalogs through this function.
+
+    A row is dropped when it is not a table, lacks ``name``, ``src`` or
+    ``format``, has a ``src`` whose scheme is not ``oras://``,
+    ``http://`` or ``https://``, has a ``sha256`` / ``content_sha256``
+    that is not 64 hex digits, or repeats an earlier row's name. A
+    document with no ``[[images]]`` rows, an unknown ``version`` and an
+    unresolved ``netboot_ref`` are reported too, without dropping
+    anything. Each report is appended to ``problems`` when the caller
+    passes a list, and logged as a warning otherwise. Raises
+    ``ValueError`` (``TOMLDecodeError`` or ``UnicodeDecodeError``) when
+    ``raw`` is not UTF-8 TOML.
 
     Backward-compat: an entry with ``netboot_ref = "<name-string>"``
-    (older nosi tags) logs a warning and is dropped on the field --
-    pixie does not resolve name-based cross-references. The rest of
-    the row is kept; the entry just won't advertise a netboot
-    sibling until nosi ships the ``netboot_src`` variant.
+    (older nosi tags) has the ref resolved to the named sibling's src
+    within the same catalog; a ref to an absent entry leaves
+    ``netboot_src`` empty and is reported.
     """
+
+    def note(reason: str) -> None:
+        if problems is None:
+            _log.warning("catalog.toml: %s", reason)
+        else:
+            problems.append(reason)
+
     text = raw.decode("utf-8") if isinstance(raw, bytes) else raw
     doc = tomllib.loads(text)
 
     version = doc.get("version")
-    if version not in (None, 1):
-        _log.warning("catalog.toml: unknown version=%r; parsing anyway", version)
+    if version is not None and (type(version) is not int or version != 1):
+        shown = repr(version)
+        if len(shown) > 80:
+            shown = shown[:80] + "..."
+        note(f"unknown version={shown}; parsing anyway")
+
+    rows = doc.get("images", [])
+    if not isinstance(rows, list):
+        note(f"images is a {type(rows).__name__}, not an array of tables")
+        return []
+    if not rows:
+        hint = "" if "version" in doc else "; is this a catalog.toml?"
+        note(f"no [[images]] rows{hint}")
+        return []
 
     entries: list[CatalogEntry] = []
+    seen: set[str] = set()
     # Legacy netboot_ref (name-string) capture: nosi's published
     # catalog.toml uses ``netboot_ref = "<sibling entry name>"``
     # rather than the URL-based ``netboot_src``. Pixie's nbdboot
@@ -157,20 +203,34 @@ def parse_catalog_toml(raw: bytes | str) -> list[CatalogEntry]:
     # Capture the ref during the first pass, then resolve name ->
     # src through the just-parsed set below.
     _pending_ref: dict[str, str] = {}
-    for row in doc.get("images", []):
+    for index, row in enumerate(rows, start=1):
         if not isinstance(row, dict):
+            note(f"dropped row {index}: a {type(row).__name__}, not a table")
             continue
         name = str(row.get("name") or "").strip()
         src = str(row.get("src") or "").strip()
         fmt = str(row.get("format") or "").strip()
         if not (name and src and fmt):
-            _log.warning("catalog.toml: dropping entry missing name/src/format: %r", row)
+            missing = [k for k, v in (("name", name), ("src", src), ("format", fmt)) if not v]
+            label = _clip(name) if name else f"row {index}"
+            note(f"dropped {label}: no {', '.join(missing)}")
             continue
+        if not src.startswith(_FETCHABLE_SCHEMES):
+            note(f"dropped {_clip(name)}: src {_clip(src)} is not oras://, http:// or https://")
+            continue
+        sha = str(row.get("content_sha256") or row.get("sha256") or "").strip().lower()
+        if sha and not is_sha256_hex(sha):
+            note(f"dropped {_clip(name)}: sha256 {_clip(sha)} is not 64 hex digits")
+            continue
+        if name in seen:
+            note(f"dropped a second row named {_clip(name)}")
+            continue
+        seen.add(name)
 
         size_bytes = row.get("size_bytes") or 0
         try:
-            size_int = int(size_bytes)
-        except (TypeError, ValueError):
+            size_int = max(int(size_bytes), 0)
+        except (TypeError, ValueError, OverflowError):
             size_int = 0
 
         netboot_src = str(row.get("netboot_src") or "").strip()
@@ -185,7 +245,7 @@ def parse_catalog_toml(raw: bytes | str) -> list[CatalogEntry]:
             arch=str(row.get("arch") or ""),
             description=str(row.get("description") or ""),
             netboot_src=netboot_src,
-            content_sha256=str(row.get("content_sha256") or row.get("sha256") or ""),
+            content_sha256=sha,
             size_bytes=size_int,
             fetched_at=str(row.get("fetched_at") or ""),
             added_at=str(row.get("added_at") or now_iso()),
@@ -201,9 +261,9 @@ def parse_catalog_toml(raw: bytes | str) -> list[CatalogEntry]:
         entries.append(entry)
 
     # Second pass: resolve legacy netboot_ref (name -> URL) against
-    # entries in this same batch. A ref that names an absent entry
-    # logs a warning and leaves netboot_src empty (renderer surfaces
-    # a readable "unavailable" plan; better than a silent orphan).
+    # entries in this same batch. A ref that names an absent entry is
+    # reported and leaves netboot_src empty (renderer surfaces a
+    # readable "unavailable" plan; better than a silent orphan).
     if _pending_ref:
         by_name = {e.name: e.src for e in entries}
         for entry in entries:
@@ -214,11 +274,9 @@ def parse_catalog_toml(raw: bytes | str) -> list[CatalogEntry]:
             if resolved:
                 entry.netboot_src = resolved
             else:
-                _log.warning(
-                    "catalog.toml entry %r netboot_ref -> %r resolved to no "
-                    "entry in the same catalog; leaving netboot_src empty",
-                    entry.name,
-                    ref,
+                note(
+                    f"{_clip(entry.name)}: netboot_ref {_clip(ref)} names no entry in "
+                    "this catalog; netboot_src left empty"
                 )
     return entries
 

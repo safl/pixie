@@ -70,6 +70,7 @@ from pathlib import Path
 from typing import Any
 
 from rich.console import Console
+from rich.markup import escape as _escape_markup
 from rich.panel import Panel
 from rich.progress import (
     BarColumn,
@@ -222,15 +223,19 @@ def _parse_size_to_bytes(s: str) -> int:
         return 0
 
 
-def load_catalog_from_source(source: str, *, timeout: float = 30.0) -> list[_TuiImage]:
-    """Load catalog rows from a path / URL into the TUI shape.
+def load_catalog_from_source(
+    source: str, *, timeout: float = 30.0
+) -> tuple[list[_TuiImage], list[str]]:
+    """Load catalog rows from a path / URL into the TUI shape, plus
+    what the parser reported (dropped rows, an unknown version, an
+    unresolved ``netboot_ref``).
 
-    Thin projection over :func:`pixie.catalog.load_source`. Same
-    accepted sources as before: local TOML path, http(s):// URL,
-    oras:// reference.
+    Thin projection over :func:`pixie.tui_catalog.load_source`, which
+    accepts a local TOML path, an http(s):// URL or an oras://
+    reference.
     """
     parsed_catalog = _catalog.load_source(source, timeout=timeout)
-    return [
+    images = [
         _TuiImage(
             name=entry.name,
             fmt=entry.format,
@@ -241,6 +246,7 @@ def load_catalog_from_source(source: str, *, timeout: float = 30.0) -> list[_Tui
         )
         for entry in parsed_catalog.entries
     ]
+    return images, list(parsed_catalog.problems)
 
 
 POST_STATUS_ERRORS = (OSError, http.client.HTTPException, ValueError)
@@ -376,6 +382,9 @@ _MUTED = "bright_black"  # secondary -- byline columns, parenthesised hints. Can
 # serial, and the live env's framebuffer.
 _ACCENT = "yellow"  # the dash: row indices + prompts + stage breadcrumb only
 _DANGER = "red"
+# Catalog parser problems printed on the image-pick screen; the rest
+# are counted.
+_CATALOG_PROBLEMS_SHOWN = 10
 _OK = "green"
 # Very dark grey for subtle zebra striping. On 256-colour terminals
 # (SSH, dev consoles) renders as a faint band; on the live env's
@@ -615,6 +624,10 @@ class PixieTui:
         # via a soft banner on the image-pick screen rather than
         # aborting the TUI.
         self._catalog_load_error: str | None = None
+        # What the catalog parser reported (dropped rows, an unknown
+        # version, an unresolved netboot_ref); printed under the header
+        # of the image-pick screen so a missing row is explained.
+        self._catalog_problems: list[str] = []
         # ``_auto`` is flipped True later by ``run()`` if the
         # server's plan says ``mode=flash``. Without a mac, stays False.
         self._auto = False
@@ -1673,6 +1686,12 @@ class PixieTui:
         )
         if self._catalog_load_error:
             self._console.print(f"[{_DANGER}]catalog load failed: {self._catalog_load_error}[/]")
+        if stage == 2:
+            shown = self._catalog_problems[:_CATALOG_PROBLEMS_SHOWN]
+            for problem in shown:
+                self._console.print(f"[{_MUTED}]catalog: {_escape_markup(problem)}[/]", emoji=False)
+            if hidden := len(self._catalog_problems) - len(shown):
+                self._console.print(f"[{_MUTED}]catalog: {hidden} more problem(s) not shown[/]")
         self._console.print()
 
     def _print_image_table(self, rows: list[_TuiImage]) -> None:
@@ -1917,12 +1936,15 @@ class PixieTui:
         local = _list_local_images(self._state.image_root)
         remote: list[_TuiImage] = []
         self._catalog_load_error = None
+        self._catalog_problems = []
         if self._state.catalog_source:
             self._console.print(
                 f"[{_MUTED}]loading catalog from {self._state.catalog_source} (timeout 30s) ...[/]"
             )
             try:
-                remote = load_catalog_from_source(self._state.catalog_source)
+                remote, self._catalog_problems = load_catalog_from_source(
+                    self._state.catalog_source
+                )
             except (
                 _catalog.CatalogError,
                 urllib.error.URLError,

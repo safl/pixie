@@ -102,6 +102,8 @@ _STATIC_DIR = _HERE / "_static"
 
 DEFAULT_STATE_DIR = Path("/var/lib/pixie")
 STATE_DIR_ENV = "PIXIE_DATA_DIR"
+# catalog.import.ok keeps at most this many parser problems in its details.
+_IMPORT_PROBLEMS_KEPT = 100
 FETCH_POOL_SIZE_ENV = "PIXIE_FETCH_POOL_SIZE"
 DEFAULT_FETCH_POOL_SIZE = 4
 
@@ -678,8 +680,9 @@ def _seed_catalog_at_startup(app: FastAPI) -> None:
         # Existing catalog (upgrade path): mark seeded, don't pollute.
         settings.set_value(CATALOG_SEEDED_KEY, "1")
         return
+    problems: list[str] = []
     try:
-        entries = parse_catalog_toml(bundled_catalog_bytes())
+        entries = parse_catalog_toml(bundled_catalog_bytes(), problems=problems)
     except (ValueError, OSError) as exc:
         logging.getLogger(__name__).warning("catalog seed: bundled catalog unreadable: %s", exc)
         return
@@ -693,7 +696,12 @@ def _seed_catalog_at_startup(app: FastAPI) -> None:
             subject_kind="catalog",
             subject_id="(bundled)",
             summary=f"seeded {len(entries)} curated catalog entries on first start",
-            details={"count": len(entries), "source": "bundled"},
+            details={
+                "count": len(entries),
+                "source": "bundled",
+                "problems": problems[:_IMPORT_PROBLEMS_KEPT],
+                "problem_count": len(problems),
+            },
         )
 
 
@@ -2732,12 +2740,11 @@ def create_app() -> FastAPI:
         _auth: None = Depends(_require_ui_auth),
     ) -> RedirectResponse:
         """Fetch a catalog TOML from the given URL and upsert every
-        entry it declares. Matches the shape bty publishes at
-        ``GET /catalog.toml``: ``version = 1`` + ``[[images]]`` array
-        with ``name``/``src``/``format`` required, ``arch`` +
-        ``netboot_src`` + ``description`` optional. Existing rows are
+        entry :func:`parse_catalog_toml` keeps. Existing rows are
         overwritten by name; unfetched rows stay unfetched (import
-        stages entries only, doesn't fetch bytes)."""
+        stages entries only, doesn't fetch bytes). The parser's problems,
+        such as a dropped row, are listed in the flash message and in the
+        event's ``details.problems``."""
         import httpx
 
         from pixie.catalog._schema import parse_catalog_toml
@@ -2746,10 +2753,11 @@ def create_app() -> FastAPI:
         if not target_url:
             set_flash(request, "Enter a catalog URL to import.", "warning")
             return RedirectResponse(url="/ui/catalog", status_code=status.HTTP_303_SEE_OTHER)
+        problems: list[str] = []
         try:
             r = httpx.get(target_url, timeout=15.0, follow_redirects=True)
             r.raise_for_status()
-            entries = parse_catalog_toml(r.content)
+            entries = parse_catalog_toml(r.content, problems=problems)
         except (httpx.HTTPError, ValueError) as exc:
             log = getattr(request.app.state, "events_log", None)
             if log is not None:
@@ -2775,14 +2783,28 @@ def create_app() -> FastAPI:
                 subject_kind="catalog",
                 subject_id=target_url,
                 summary=f"imported {len(entries)} entries from {target_url} ({added} new)",
-                details={"url": target_url, "count": len(entries), "new": added},
+                details={
+                    "url": target_url,
+                    "count": len(entries),
+                    "new": added,
+                    "problems": problems[:_IMPORT_PROBLEMS_KEPT],
+                    "problem_count": len(problems),
+                },
             )
-        set_flash(
-            request,
+        message = (
             f"Imported {len(entries)} source(s) ({added} new). "
-            "Hit Fetch on a row to download its bytes.",
-            "success",
+            "Hit Fetch on a row to download its bytes."
         )
+        if problems:
+            # The flash rides in the session cookie, which a browser
+            # drops past 4 KiB; a non-ASCII character costs up to 16
+            # bytes there (a \uXXXX pair, then base64). Show two reasons
+            # and point at the Events page for the rest.
+            shown = "; ".join(p[:120] for p in problems[:2])
+            message += f" {len(problems)} problem(s): {shown}"
+            if len(problems) > 2:
+                message += "; the catalog.import.ok event on the Events page lists more."
+        set_flash(request, message, "warning" if problems else "success")
         return RedirectResponse(url="/ui/catalog", status_code=status.HTTP_303_SEE_OTHER)
 
     # ---------- settings pane ---------------------------------------
