@@ -11,6 +11,12 @@ operator-facing summary.
 
 ## [Unreleased]
 
+### Removed
+
+- **`POST /ui/catalog/add`.** No page posted to this form route. Add
+  an entry with `POST /catalog/entries`, or through Import on the
+  Catalog page.
+
 ### Changed
 
 - **CI boots the pixie-live-env image built in the same run.** The

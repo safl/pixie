@@ -26,18 +26,17 @@ from __future__ import annotations
 # (``subject_kind = "catalog"``) since one import touches many entries.
 
 CATALOG_ENTRY_ADDED = "catalog.entry.added"
-"""A new row landed via POST /catalog/entries, POST /ui/catalog/add,
-or one of the entries in POST /ui/catalog/import. ``details.src``
-carries the source URL so an operator can grep the log by URL."""
+"""A new row landed via POST /catalog/entries. POST /ui/catalog/import
+emits ``catalog.import.ok`` instead of one of these per entry."""
 
 CATALOG_ENTRY_DELETED = "catalog.entry.deleted"
 """Row deleted via POST /ui/catalog/delete or DELETE /catalog/entries.
 On-disk bytes are NOT touched here (see ``catalog.blob.deleted``)."""
 
 CATALOG_ENTRY_UPDATED = "catalog.entry.updated"
-"""A catalog entry's metadata was overwritten (Import overwrote an
-existing name; a future edit-entry form lands here too). Fetch is
-tracked separately via the ``catalog.fetch.*`` triple."""
+"""An Update fetch on an already-fetched entry finished and replaced its
+bytes. ``details.content_sha256`` names the new bytes; the fetch itself
+is tracked separately via the ``catalog.fetch.*`` events."""
 
 CATALOG_FETCH_STARTED = "catalog.fetch.started"
 """Fetch pipeline kicked off. ``details`` carries the source URL +
@@ -70,8 +69,7 @@ confirmed through the in-use warning banner."""
 CATALOG_IMPORT_OK = "catalog.import.ok"
 """POST /ui/catalog/import fetched a catalog.toml and upserted every
 entry. ``details.url`` + ``details.count`` + ``details.new``
-summarise the result; individual ``catalog.entry.added`` /
-``.updated`` events fire per entry."""
+summarise the result; no per-entry event fires."""
 
 CATALOG_IMPORT_FAILED = "catalog.import.failed"
 """POST /ui/catalog/import could not reach the URL or parse the TOML.
