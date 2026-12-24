@@ -11,6 +11,16 @@ operator-facing summary.
 
 ## [Unreleased]
 
+### Changed
+
+- **CI boots the pixie-live-env image built in the same run.** The
+  live-env modes chain test (pixie-inventory, pixie-tui,
+  pixie-flash-once) fetched the latest release's image, so a regression
+  in the image build or in the pixie CLI inside the image appeared
+  only after the next release. The test now serves the image that the
+  `build-live-env-image` job produced, and fails when pixie's fetched
+  content sha differs from that build's `.content-sha256`.
+
 ### Fixed
 
 - **`pixie-lab purge` removes nothing while the container may still

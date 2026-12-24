@@ -134,8 +134,9 @@ test-pxe-nbdboot:
 
 # Consolidated live-env-modes chain: nbdboots the pixie-live-env image
 # once, then exercises pixie-inventory / -tui / -flash-once against it
-# in sequence. Needs the same host tools as test-pxe + internet for the
-# pixie-live-env release image + arch bundle + nosi flash target.
+# in sequence. Needs the same host tools as test-pxe, a prior
+# `make live-env-image`, and internet for the arch bundle + nosi flash
+# target.
 test-pxe-live-env-modes:
 	cd cijoe && cijoe tasks/test-pxe-live-env-modes.yaml --monitor -c configs/test-pxe-live-env-modes.toml
 

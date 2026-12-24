@@ -402,18 +402,27 @@ jobs:
     # Consolidated: nbdboots the pixie-live-env image ONCE, then runs
     # pixie-inventory / -tui / -flash-once against it in sequence (one
     # heavy image fetch, three client boots, destructive flash last).
-    # Fetches the pinned pixie-live-env release image (https) + its
-    # arch-headless netboot bundle (oras) + the nosi flash target
-    # (oras). No build-media dependency.
+    # Boots the image build-live-env-image produced in this run: the
+    # test serves the downloaded artifact from 127.0.0.1 and points the
+    # seeded pixie-live-env entry at it (live_env_image_dir in
+    # cijoe/configs/test-pxe-live-env-modes.toml). Fetches the
+    # arch-headless netboot bundle + the nosi flash target over oras.
     #
     # 90 min: the pixie-live-env img.gz fetch + the flash submode's
     # ~2.6 GiB nosi image pull/decompress + three sequential QEMU boots
     # dominate wall clock.
+    needs: build-live-env-image
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v6
       - uses: ./.github/actions/podman-registry-mirror
+
+      - name: Download pixie-live-env image
+        uses: actions/download-artifact@v8
+        with:
+          name: pixie-live-env-image-x86_64
+          path: ~/system_imaging/disk/
 
       - name: Install host tools (qemu, dnsmasq, ipxe, bridge)
         run: |

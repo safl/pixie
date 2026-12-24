@@ -9,14 +9,15 @@ doc: |
   1. ``pxe_prepare``: build the ``pixie:pxetest`` container image
      from this checkout.
   2. ``pxe_run_chain_test`` with ``mode = "live-env-modes"``: brings up
-     pixie ONCE, adds + fetches the pinned pixie-live-env disk image
-     (an https release asset) + its arch-headless netboot bundle (an
-     oras ref), sets ``live_env.image_sha`` to the fetched image, then
-     for each of pixie-inventory / pixie-tui / pixie-flash-once: binds
-     the client MAC to that mode, PXE-boots a fresh QEMU client that
-     nbdboots the live-env image, asserts the common boot markers +
-     the submode's marker, and runs the submode's server-side verify
-     (inventory blob posted / bind-not-flipped / flashed bytes).
+     pixie ONCE, points the seeded pixie-live-env entry at the image in
+     ``live_env_image_dir`` (served from 127.0.0.1), fetches it + its
+     arch-headless netboot bundle (an oras ref), sets
+     ``live_env.image_sha`` to the fetched image, then for each of
+     pixie-inventory / pixie-tui / pixie-flash-once: binds the client
+     MAC to that mode, PXE-boots a fresh QEMU client that nbdboots the
+     live-env image, asserts the common boot markers + the submode's
+     marker, and runs the submode's server-side verify (inventory blob
+     posted / bind-not-flipped / flashed bytes).
 
   Consolidated on purpose: one heavy image fetch, three client boots,
   destructive flash last. Covers the live-env MODE dispatch end to end
@@ -24,8 +25,8 @@ doc: |
   rendered plan.
 
   Requires: podman, qemu-system-x86, dnsmasq, ipxe,
-  bridge-utils / iproute2, KVM, passwordless sudo, and internet access
-  to github.com/safl/pixie releases + ghcr.io.
+  bridge-utils / iproute2, KVM, passwordless sudo, a pixie-live-env
+  image from ``make live-env-image``, and internet access to ghcr.io.
 
 steps:
 - name: pxe_prepare
