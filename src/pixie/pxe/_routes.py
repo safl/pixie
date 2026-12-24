@@ -19,6 +19,7 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import PlainTextResponse
 
+from pixie.catalog._fetcher import DECOMPRESSED_ON_FETCH
 from pixie.events._kinds import (
     MACHINE_DISCOVERED,
     MACHINE_FLASHED,
@@ -402,7 +403,7 @@ def pxe_plan_json(request: Request, mac: str) -> dict[str, Any]:
         # format (``img.gz`` / ``img.zst`` / ``img.xz`` / ``img``).
         # Pixie's fetcher decompresses ``img.gz`` / ``img.zst`` /
         # ``img.xz`` at fetch time and stores the DECOMPRESSED bytes
-        # in the blob (see catalog._fetcher._COMPRESSED_IMG_FORMATS
+        # in the blob (see catalog._fetcher.DECOMPRESSED_ON_FETCH
         # + _decompress_to_tmpfile). The blob route serves those
         # decompressed bytes verbatim, so the flash pipeline in the
         # live env must NOT try to gunzip/unzstd/unxz the stream --
@@ -414,8 +415,7 @@ def pxe_plan_json(request: Request, mac: str) -> dict[str, Any]:
         # ``format=img.gz`` payload from an entry we already
         # decompressed sends the CLI into gunzip-on-raw-bytes and
         # the flash never completes.
-        _COMPRESSED_IMG_FORMATS = {"img.gz", "img.zst", "img.xz"}
-        plan_format = "img" if entry.format in _COMPRESSED_IMG_FORMATS else entry.format
+        plan_format = "img" if entry.format in DECOMPRESSED_ON_FETCH else entry.format
         plan: dict[str, Any] = {
             "mode": "flash",
             "image": image_url,

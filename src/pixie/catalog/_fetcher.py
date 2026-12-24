@@ -371,7 +371,7 @@ def fetch(
             _log.info(
                 "fetch %r: extracted %d artifacts to %s", entry.name, len(artifacts), artifact_dir
             )
-        elif entry.format in _COMPRESSED_IMG_FORMATS:
+        elif entry.format in DECOMPRESSED_ON_FETCH:
             # ``img.gz`` / ``img.zst`` / ``img.xz`` publish the SOURCE
             # as compressed bytes but the appliance's boot chain (NBD
             # -> initrd -> mount) needs raw block-device bytes.
@@ -441,8 +441,11 @@ def fetch(
     )
 
 
-_COMPRESSED_IMG_FORMATS = frozenset({"img.gz", "img.zst", "img.xz"})
-_WHOLE_DISK_IMG_FORMATS = frozenset({"img", "img.gz", "img.zst", "img.xz"})
+# Formats whose bytes fetch decompresses into the blob, so the blob
+# route serves them as raw ``img``. The PXE flash plan reads this set
+# to advertise ``format = "img"`` for them.
+DECOMPRESSED_ON_FETCH = frozenset({"img.gz", "img.zst", "img.xz"})
+_WHOLE_DISK_IMG_FORMATS = DECOMPRESSED_ON_FETCH | {"img"}
 
 
 def _extract_rootfs_if_partitioned(
