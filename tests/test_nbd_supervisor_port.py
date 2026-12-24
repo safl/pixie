@@ -5,7 +5,6 @@ decide whether an export is serving."""
 from __future__ import annotations
 
 import threading
-import time
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -29,10 +28,7 @@ class _FakeNbdkit:
 
     def stop(self, nbd: NbdServer, name: str) -> None:
         self.exit_file.touch()
-        deadline = time.monotonic() + 5
-        while nbd.is_running(name) and time.monotonic() < deadline:
-            time.sleep(0.05)
-        assert not nbd.is_running(name)
+        nbd._procs[name].wait(timeout=5)
 
 
 @pytest.fixture
