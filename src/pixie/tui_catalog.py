@@ -1,8 +1,7 @@
 """pixie catalog manifest: TOML parser + URL canonicalisation.
 
-A catalog manifest (TOML, ``${PIXIE_STATE_DIR}/catalog.toml`` by
-default) lists named images with upstream ``src`` URLs and (optional)
-pinned ``sha256`` digests:
+A catalog manifest (TOML) lists named images with upstream ``src``
+URLs and (optional) pinned ``sha256`` digests:
 
 .. code-block:: toml
 
@@ -15,9 +14,8 @@ pinned ``sha256`` digests:
     format = "img.zst"
 
 pixie holds no image bytes. The live env fetches each ``src``
-directly; this module is the schema parser + URL canonicaliser + the
-``stream_src`` proxy helper pixie's /images route uses for oras-style
-sources. ``image_ref_for_src`` produces the stable provenance id
+directly; this module is the schema parser + URL canonicaliser.
+``image_ref_for_src`` produces the stable provenance id
 machine bindings target -- pure math over the canonical URL.
 
 Module is stdlib-only -- ``tomllib`` is in Python 3.11+ stdlib,
@@ -27,7 +25,6 @@ Module is stdlib-only -- ``tomllib`` is in Python 3.11+ stdlib,
 from __future__ import annotations
 
 import hashlib
-import os
 import tomllib
 import urllib.error
 import urllib.parse
@@ -243,18 +240,6 @@ def load_bytes(raw_bytes: bytes, *, source: str = "<bytes>") -> Catalog:
     return Catalog(version=version, entries=tuple(entries))
 
 
-def load(path: Path) -> Catalog:
-    """Parse a TOML manifest from a local file path.
-
-    Thin wrapper around :func:`load_bytes` for the file-path case.
-    Raises :class:`CatalogError` on missing files plus everything
-    :func:`load_bytes` raises.
-    """
-    if not path.exists():
-        raise CatalogError(f"catalog not found: {path}")
-    return load_bytes(path.read_bytes(), source=str(path))
-
-
 # Cap for ``fetch_bytes`` over http(s) and oras. 4 MiB is roomy for
 # a hand-edited TOML index (hundreds of entries) while keeping a
 # hostile / misconfigured remote from OOMing the caller. Local-file
@@ -332,25 +317,6 @@ def load_source(source: str, *, timeout: float = 30.0) -> Catalog:
     """
     raw = fetch_bytes(source, timeout=timeout)
     return load_bytes(raw, source=source)
-
-
-def default_manifest_path() -> Path | None:
-    """Resolve the manifest path from the environment.
-
-    Order: ``$PIXIE_CATALOG_FILE`` (explicit path), else
-    ``${PIXIE_STATE_DIR}/catalog.toml`` (default colocation). Returns
-    ``None`` if no path is configured AND the default-colocated
-    file does not exist -- so the absence of a catalog is not an
-    error, it's just "no catalog configured".
-    """
-    explicit = os.environ.get("PIXIE_CATALOG_FILE")
-    if explicit:
-        return Path(explicit)
-    state_dir = Path(os.environ.get("PIXIE_STATE_DIR", "/var/lib/pixie"))
-    candidate = state_dir / "catalog.toml"
-    if candidate.exists():
-        return candidate
-    return None
 
 
 # ---------------------------------------------------------------------------
@@ -499,153 +465,3 @@ def image_ref_for_src(src: str) -> str:
     """
     canonical = canonicalise_src(src)
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
-
-
-def stream_src(
-    src: str,
-    *,
-    chunk_size: int = 1 << 20,
-    timeout: float = 300.0,
-) -> tuple[Iterator[bytes], int | None]:
-    """Open a remote ``src`` (oras:// / http(s)://) and return
-    ``(chunk_iterator, content_length_or_None)`` for streaming the bytes
-    straight through to a client WITHOUT caching to disk.
-
-    pixie's image-serve path uses this to proxy a remote image to a
-    flashing client: bytes flow source -> server -> client as they
-    arrive (no buffer-then-serve, no .tmp), so the client's
-    ``curl | dd`` starts writing immediately and a large image never
-    times out a probe or thrashes a cache. ``file://`` srcs are already
-    local and raise ``ValueError``.
-
-    The returned iterator owns the connection and closes it when
-    exhausted (or when the consumer stops iterating + it's GC'd).
-    """
-    if src.startswith("oras://"):
-        from pixie import oras as _oras
-
-        resolved = _oras.resolve_ref(src, timeout=timeout)
-        req = urllib.request.Request(resolved.blob_url, headers=resolved.headers)
-        resp = urllib.request.urlopen(req, timeout=timeout)
-    elif src.startswith(("http://", "https://")):
-        resp = urllib.request.urlopen(src, timeout=timeout)
-    else:
-        raise ValueError(f"stream_src handles only oras:// / http(s):// srcs: {src!r}")
-    try:
-        cl = resp.headers.get("Content-Length")
-        total = int(cl) if cl is not None else None
-    except (ValueError, AttributeError):
-        total = None
-
-    def _chunks() -> Iterator[bytes]:
-        # Track emitted bytes so an upstream close that arrives before
-        # ``Content-Length`` is reached surfaces as a hard error
-        # instead of a silent short-read. Without this, the
-        # StreamingResponse downstream finishes cleanly while the
-        # client (curl / dd) detects the mismatch as exit 18; the
-        # pixie journal contains no record of WHICH blob truncated
-        # OR by how much.
-        emitted = 0
-        try:
-            while True:
-                chunk = resp.read(chunk_size)
-                if not chunk:
-                    break
-                emitted += len(chunk)
-                yield chunk
-        finally:
-            resp.close()
-        if total is not None and emitted < total:
-            # Raise AFTER ``resp.close()`` so the upstream connection
-            # is reaped cleanly; the in-flight HTTP response has
-            # already been emitted up to ``emitted`` bytes. The
-            # exception propagates up to the caller as a CatalogError
-            # which they can surface / log as they see fit.
-            raise CatalogError(f"upstream short read on {src!r}: got {emitted} of {total} bytes")
-
-    return _chunks(), total
-
-
-def parse_sha256_manifest(text: str, target_name: str | None = None) -> str:
-    """Parse a sha256sum-style manifest body and return the matching
-    digest.
-
-    Accepted shapes:
-
-    - Single-line bare digest: ``"abc123...def\\n"`` (64 lower-hex).
-    - sha256sum output: ``"<digest>  <filename>\\n"`` -- one or more
-      lines, with two-space or whitespace separator. ``*`` and
-      ``./`` filename prefixes are stripped (sha256sum binary-mode
-      marker / relative-path noise).
-
-    If ``target_name`` is given, return the digest whose filename
-    matches; otherwise return the digest of the first usable line.
-    Raises :class:`CatalogError` on empty input, malformed digests,
-    or a missing target filename.
-    """
-    lines = [line.strip() for line in text.splitlines() if line.strip()]
-    if not lines:
-        raise CatalogError("empty sha256 manifest")
-
-    candidates: list[tuple[str, str | None]] = []
-    for raw in lines:
-        parts = raw.split(maxsplit=1)
-        digest = parts[0].strip().lower()
-        if not _images.is_sha256_hex(digest):
-            raise CatalogError(f"malformed sha256 line in manifest: {raw!r}")
-        name = parts[1].lstrip("*./").strip() if len(parts) == 2 else None
-        candidates.append((digest, name))
-
-    if target_name is not None:
-        for digest, name in candidates:
-            if name == target_name:
-                return digest
-        raise CatalogError(
-            f"sha256 manifest does not list a digest for {target_name!r}; "
-            f"available names: {sorted(n for _, n in candidates if n)}"
-        )
-    # No target requested: take the first line. Caller's choice.
-    return candidates[0][0]
-
-
-# sha256sum-style manifests are tiny in practice: one line per
-# artifact at ~80 bytes each. 1 MiB caps a maliciously-large or
-# wrong-URL response without rejecting any plausible real
-# manifest. Without this cap, a ``sha_url`` that points at a
-# multi-GB file (operator typo into the image url field) reads
-# the whole body into memory.
-_SHA_MANIFEST_MAX_BYTES = 1 << 20
-
-
-def fetch_sha256_for_url(image_url: str, sha_url: str, *, timeout: float = 30.0) -> str:
-    """Fetch ``sha_url``, parse it, and return the sha256 digest of
-    the file that ``image_url`` would download.
-
-    The match is filename-based: ``Path(urlparse(image_url).path).name``
-    is the target. Most upstream conventions ship a per-artifact
-    sha256 manifest with that exact filename, so the lookup is
-    direct. If the manifest only carries one entry, that entry is
-    returned regardless of name.
-
-    Raises :class:`CatalogError` if the body is larger than
-    :data:`_SHA_MANIFEST_MAX_BYTES` (defends against the operator
-    pasting an *image* URL into the sha_url field by accident).
-    """
-    target = Path(urllib.parse.urlparse(image_url).path).name
-    req = urllib.request.Request(sha_url)
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            # Read one byte past the cap so we can distinguish
-            # "fits in the cap" from "exceeded the cap"; the OS
-            # short-reads aren't reliable here.
-            raw = resp.read(_SHA_MANIFEST_MAX_BYTES + 1)
-    except (urllib.error.URLError, ConnectionError, TimeoutError) as exc:
-        raise CatalogError(f"GET {sha_url} failed: {exc}") from exc
-    if len(raw) > _SHA_MANIFEST_MAX_BYTES:
-        raise CatalogError(
-            f"sha256 manifest at {sha_url} is larger than "
-            f"{_SHA_MANIFEST_MAX_BYTES} bytes; refusing to parse "
-            f"(did you paste an image URL into the sha_url field?)"
-        )
-    body = raw.decode("utf-8")
-    return parse_sha256_manifest(body, target_name=target or None)
