@@ -19,6 +19,12 @@ operator-facing summary.
 - **`make ipxe`.** The target built a custom iPXE that neither the
   container image nor CI used; the container serves Debian's stock
   iPXE with an `autoexec.ipxe`.
+- **The `tomlkit` dependency.** Nothing in pixie imported it.
+  `pip install pixie-lab` no longer installs it, and the live-env and
+  usbboot images no longer vendor it. A CI test now fails when a runtime
+  dependency is not imported by pixie, or when the packages vendored
+  next to the live-env CLI differ from the third-party packages the CLI
+  imports.
 
 ### Changed
 

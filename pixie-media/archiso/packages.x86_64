@@ -46,7 +46,7 @@ openssh
 curl
 
 # pixie CLI runtime (the vendored tree under /opt/pixie/lib runs on
-# stock python3 + stdlib urllib; rich + tomlkit are vendored alongside).
+# stock python3 + stdlib urllib; rich is vendored alongside).
 python
 
 # shell + base operator UX. inetutils provides /usr/bin/hostname, which

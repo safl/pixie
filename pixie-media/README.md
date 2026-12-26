@@ -60,7 +60,8 @@ make build VARIANT=usbboot-pc
 runs `cijoe tasks/usbboot-pc.yaml`, whose single `archiso_build` step:
 
 1. Copies `archiso/` into a working dir and vendors the pixie-lab CLI
-   (`uv build --wheel` -> `pip install --target`, plus rich + tomlkit)
+   (`uv build --wheel` -> `pip install --target`, plus `CLI_RUNTIME_DEPS`
+   from `cijoe/scripts/live_env_image.py`)
    into its `airootfs/opt/pixie/lib` so the live env's stock python3
    runs it. Stamps the pixie version into the profile.
 2. Runs `mkarchiso` inside a privileged, host-networked **archlinux

@@ -17,7 +17,7 @@ classifiers = [
     "Operating System :: POSIX :: Linux",
 ]
 # Runtime deps: FastAPI + uvicorn + Jinja stack + session-cookie signing
-# + form parsing + tomlkit + Rich for the TUI +
+# + form parsing + Rich for the TUI +
 # httpx for the catalog-import fetch. Kept intentionally lean; every
 # other pipeline uses stdlib (urllib for downloads, tarfile / lzma /
 # gzip / subprocess-to-zstd for decompression, sqlite3 for state).
@@ -30,7 +30,6 @@ dependencies = [
     "itsdangerous>=2.1",
     # Required by FastAPI's ``Form()`` parsing for the login form.
     "python-multipart>=0.0.9",
-    "tomlkit>=0.12",
     # Rich renders the operator TUI (the ``pixie`` console script).
     "rich>=13",
     # Catalog Import UI fetches a remote ``catalog.toml`` at the
@@ -79,6 +78,10 @@ dev = [
     "pytest-cov>=5",
     "ruff>=0.6",
     "mypy>=1.10",
+    # tests/test_machine_info.py checks that /machines/{ref}/info is
+    # representable as TOML. pixie reads TOML with tomllib and writes it
+    # without a TOML library.
+    "tomlkit>=0.12",
 ]
 
 [tool.ruff]
