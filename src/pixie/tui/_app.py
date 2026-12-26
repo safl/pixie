@@ -563,7 +563,7 @@ class PixieTui:
           typing the URL).
         * ``mac`` set -> server-driven mode. ``run()`` GETs
           ``<server>/pxe/<mac>/plan`` and dispatches:
-            - ``plan.mode == "flash"``     -> ``_run_auto`` (no prompts)
+            - ``plan.mode == "flash"``     -> ``_run_auto`` (prompts only after a failed flash)
             - ``plan.mode == "interactive"`` -> interactive wizard with
               the catalog the server suggests
             - ``plan.mode == "inventory"`` -> post disk inventory, then
@@ -850,7 +850,7 @@ class PixieTui:
             post_pxe_status(self._state.pxe_done_base, self._state.mac, "failed", reason)
 
     def _run_auto(self) -> int:
-        """Scripted flash path: plan-driven, no prompts.
+        """Scripted flash path: plan-driven, no prompts before or during the flash.
 
         The pixie's /pxe/<mac>/plan response provides every
         argument needed for the flash. ``pixie``'s job is to:
@@ -866,8 +866,8 @@ class PixieTui:
         On any failure: prints a red Panel, POSTs ``status=failed``, and
         returns a non-zero code without rebooting; the caller then opens
         the interactive wizard. When the flash itself fails or is
-        cancelled, ``_screen_flash_running`` waits for Enter before
-        returning, so the POST follows the keypress.
+        cancelled, the POST goes out before the Enter prompt that keeps
+        the Panel on screen.
         Uses the same screens/panels the interactive wizard uses, so
         operator-visible chrome is identical between scripted +
         interactive runs.
@@ -992,6 +992,7 @@ class PixieTui:
         self._screen_flash_running(plan)
         if not self._state.post_flash:
             self._post_auto_failure("flash did not complete (write or verify failed)")
+            self._pause_for_ack()
             return 5
 
         # Stable serial-console marker for the PXE chain test
@@ -1273,6 +1274,8 @@ class PixieTui:
             return "quit"
         if choice == "yes":
             self._screen_flash_running(plan)
+            if not self._state.post_flash:
+                self._pause_for_ack()
             return "continue"
         if choice in ("b", "back", "n", "no", ""):
             self._state.back()
@@ -1292,7 +1295,9 @@ class PixieTui:
         ``FlashProgress`` callback.
 
         On success, sets ``self._state.post_flash = True`` so the
-        next ``stage()`` returns REBOOT_OR_DONE.
+        next ``stage()`` returns REBOOT_OR_DONE. On failure or cancel it
+        prints a red Panel and returns without waiting for Enter, so the
+        auto-flash caller can POST ``status=failed`` before it waits.
         """
         self._console.clear()
         self._print_header(stage=4)
@@ -1482,7 +1487,6 @@ class PixieTui:
                     title="Cancelled",
                 )
             )
-            self._pause_for_ack()
         else:
             self._console.print(
                 Panel(
@@ -1492,7 +1496,6 @@ class PixieTui:
                     title="Flash failed",
                 )
             )
-            self._pause_for_ack()
 
     def _screen_reboot_or_done(self) -> str:
         """Stage 5: flash succeeded. Offer reboot.

@@ -148,3 +148,55 @@ def test_post_pxe_status_read_timeout_is_not_a_urlerror(server: _Server) -> None
     server.delay = 1.0
     with pytest.raises(TimeoutError):
         _app.post_pxe_status(_url(server), _MAC, "done", timeout=0.3)
+
+
+@pytest.mark.parametrize("outcome", ["failed", "cancelled"])
+def test_auto_flash_failure_is_posted_before_the_enter_prompt(
+    outcome: str, server: _Server, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An unattended box has nobody to press Enter, so the "failed" POST
+    must reach the server before the console waits for a keypress."""
+    tui, reboots = _auto_tui(_url(server), monkeypatch)
+    exc = flash.FlashCancelled() if outcome == "cancelled" else flash.FlashError("dd exited 1")
+
+    def execute_plan(*a: Any, **kw: Any) -> None:
+        raise exc
+
+    monkeypatch.setattr(flash, "execute_plan", execute_plan)
+    posts_at_prompt: list[list[str]] = []
+    monkeypatch.setattr(
+        _app.Prompt, "ask", lambda *a, **kw: posts_at_prompt.append(list(server.posts)) or ""
+    )
+    assert tui._run_auto() == 5
+    assert reboots == []
+    assert len(posts_at_prompt) == 1
+    assert len(posts_at_prompt[0]) == 1
+    assert posts_at_prompt[0][0].startswith('{"status": "failed"')
+
+
+@pytest.mark.parametrize(
+    ("raised", "acks"),
+    [(None, 0), (flash.FlashError("dd exited 1"), 1), (flash.FlashCancelled(), 1)],
+)
+def test_interactive_flash_waits_for_enter_only_after_a_failure(
+    raised: Exception | None, acks: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tui = _app.PixieTui()
+    tui._state.selected_image = _app._TuiImage(name="x.img", fmt="img", size_bytes=0)
+    tui._state.selected_disk = {"path": "/dev/sdz"}
+
+    def execute_plan(*a: Any, **kw: Any) -> None:
+        if raised is not None:
+            raise raised
+
+    monkeypatch.setattr(flash, "execute_plan", execute_plan)
+    monkeypatch.setattr(tui, "_probe_and_plan", lambda image, disk: (object(), []))
+    monkeypatch.setattr(tui, "_print_flash_plan", lambda plan, errors: None)
+    monkeypatch.setattr(tui, "_register_uefi_boot_entry", lambda plan: None)
+    monkeypatch.setattr(tui, "_ask", lambda prompt: "yes")
+    prompts: list[str] = []
+    monkeypatch.setattr(_app.Prompt, "ask", lambda text, **kw: prompts.append(text) or "")
+    assert tui._screen_confirm_flash() == "continue"
+    assert tui._state.post_flash is (raised is None)
+    assert len(prompts) == acks
+    assert all("press Enter" in p for p in prompts)
