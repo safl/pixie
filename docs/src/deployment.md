@@ -195,7 +195,14 @@ and NBD across addresses.
 ### Common tuning
 
 **`PIXIE_PUBLIC_HOST`** (default: `PIXIE_HOST_ADDR`) - override if
-pixie is behind a reverse proxy for HTTP.
+pixie is behind a reverse proxy for HTTP. `GET /catalog.toml` does not
+use it: the image URLs it lists are built on the URL the client used for
+the request, so a reverse proxy must pass the original `Host` header.
+For TLS it must also send `X-Forwarded-Proto`, which uvicorn trusts only
+from the addresses in `FORWARDED_ALLOW_IPS` (default `127.0.0.1`, which
+covers a proxy on the same host). uvicorn reads that variable, not
+pixie, so for a proxy elsewhere add it to the `environment:` block of
+`compose.yml`; a line in `envvars` does not reach the container.
 
 **`PIXIE_NBD_PUBLIC_HOST`** (default: `PIXIE_PUBLIC_HOST`) - override
 if HTTP is proxied but NBD is direct.

@@ -299,16 +299,13 @@ def probe_image_url(
     would require pulling part of the body. Validation handles
     ``None`` by skipping the size-fits-target check with a note.
 
-    ``format_hint`` is the catalog entry's declared format
-    (``CatalogEntry.format`` or ``ImageEntry.format``). When the URL
-    path's filename has no recognised extension -- e.g. pixie's
-    ``/images/<sha>/<display-name>`` route where the trailing
-    segment is human text without a file extension -- URL-based
-    detection returns ``None`` and ``validate_plan`` rejects the
-    plan with "image format not recognised". The hint lets the
-    caller (which read the catalog and knows the format) supply
-    it as a fallback so the probe doesn't fail just because the
-    URL's decorative filename lacks an extension.
+    ``format_hint`` is the catalog entry's or the PXE plan's declared
+    format. A hint in :data:`pixie.images.BINDABLE_FORMATS` takes
+    precedence over the URL path's filename; any other hint is
+    ignored. On pixie's ``/b/<sha>/<name>`` route the last segment is
+    the entry name, which describes the upstream source: an entry
+    named ``debian.img.gz`` is served there decompressed, as ``img``.
+    Without a usable hint the format comes from the filename.
 
     ``expected_sha`` is the catalog / server's declared content digest
     (bare 64-hex or ``sha256:<hex>``) for a plain-HTTP source; it is
@@ -331,14 +328,12 @@ def probe_image_url(
     if parsed.scheme not in ("http", "https"):
         raise ValueError(f"image URL must be http://, https://, or oras://: {url}")
     filename = Path(parsed.path).name or "image"
-    fmt = images.detect_format(Path(filename))
-    if fmt is None:
-        # URL filename didn't carry a recognised extension. Fall
-        # back to the caller-supplied hint (catalog entry's
-        # ``format`` field) if any. ``validate_plan`` will still
-        # reject ``None`` -> caller saw an "image format not
-        # recognised" error when both fail.
-        fmt = format_hint
+    # ``validate_plan`` rejects ``None`` with "image format not
+    # recognised" when neither names a format.
+    if format_hint in images.BINDABLE_FORMATS:
+        fmt: str | None = format_hint
+    else:
+        fmt = images.detect_format(Path(filename))
 
     size_bytes = 0
     virtual_size_bytes: int | None = None

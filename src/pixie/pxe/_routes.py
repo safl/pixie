@@ -19,7 +19,8 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import PlainTextResponse
 
-from pixie.catalog._fetcher import DECOMPRESSED_ON_FETCH
+from pixie._util import blob_url
+from pixie.catalog._fetcher import served_format
 from pixie.events._kinds import (
     MACHINE_DISCOVERED,
     MACHINE_FLASHED,
@@ -384,38 +385,13 @@ def pxe_plan_json(request: Request, mac: str) -> dict[str, Any]:
         if entry is None:
             return {"mode": "interactive"}
         ctx = _render_context(request)
-        # URL-quote the entry name for the image URL path segment:
-        # nosi's operator-facing names contain spaces + parens
-        # ("nosi debian-13-headless (x86_64, 2026.W29)") and pushing
-        # them through the client's ``urllib.request.urlopen`` on
-        # the live env drops the path from the URL entirely (parser
-        # rejects raw whitespace in a URL). The blob route serves
-        # by sha only, so the display name is decorative; encode it
-        # for safe transport, leave the top-level ``name`` field
-        # decoded for operator-readable logging on the client side.
-        import urllib.parse as _urlparse
-
-        image_url = (
-            f"http://{ctx.host}:{ctx.port}"
-            f"/b/{row.image_content_sha256}/{_urlparse.quote(entry.name, safe='')}"
-        )
-        # ``entry.format`` in the catalog is the ORIGINAL upstream
-        # format (``img.gz`` / ``img.zst`` / ``img.xz`` / ``img``).
-        # Pixie's fetcher decompresses ``img.gz`` / ``img.zst`` /
-        # ``img.xz`` at fetch time and stores the DECOMPRESSED bytes
-        # in the blob (see catalog._fetcher.DECOMPRESSED_ON_FETCH
-        # + _decompress_to_tmpfile). The blob route serves those
-        # decompressed bytes verbatim, so the flash pipeline in the
-        # live env must NOT try to gunzip/unzstd/unxz the stream --
-        # the bytes on the wire are already raw ``img``.
-        #
-        # Advertise ``format=img`` for any compressed variant whose
-        # bytes are pre-decompressed on disk. Leaves plain ``img``
-        # + ``tar.gz`` (bundle) untouched. Without this, a
-        # ``format=img.gz`` payload from an entry we already
-        # decompressed sends the CLI into gunzip-on-raw-bytes and
-        # the flash never completes.
-        plan_format = "img" if entry.format in DECOMPRESSED_ON_FETCH else entry.format
+        # Leave the top-level ``name`` decoded for operator-readable
+        # logging on the client side; blob_url quotes it for the URL.
+        image_url = blob_url(f"http://{ctx.host}:{ctx.port}", row.image_content_sha256, entry.name)
+        # The blob holds decompressed bytes for a compressed entry, so a
+        # ``format=img.gz`` plan would send the live env into gunzip on raw
+        # bytes and the flash would never complete.
+        plan_format = served_format(entry.format)
         plan: dict[str, Any] = {
             "mode": "flash",
             "image": image_url,

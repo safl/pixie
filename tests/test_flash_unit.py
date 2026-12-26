@@ -466,6 +466,21 @@ def test_probe_image_url_no_extension_uses_format_hint(monkeypatch) -> None:
     assert info.format == "img.zst"
 
 
+def test_probe_image_url_format_hint_wins_over_the_filename(monkeypatch) -> None:
+    # pixie's /b/<sha>/<name> route serves an entry named like its
+    # compressed source as decompressed ``img``.
+    _mock_urlopen(monkeypatch, _FakeResp("100"))
+    info = flash.probe_image_url("http://h/b/abc123/debian.img.gz", format_hint="img")
+    assert info.format == "img"
+
+
+@pytest.mark.parametrize("hint", ["raw", "IMG.ZST", "zst", "tar.gz", ""])
+def test_probe_image_url_ignores_an_unsupported_format_hint(monkeypatch, hint: str) -> None:
+    _mock_urlopen(monkeypatch, _FakeResp("100"))
+    info = flash.probe_image_url("http://h/foo.img.zst", format_hint=hint)
+    assert info.format == "img.zst"
+
+
 def test_probe_image_url_bad_content_length_folds_to_unknown(monkeypatch) -> None:
     _mock_urlopen(monkeypatch, _FakeResp("not-a-number"))
     info = flash.probe_image_url("http://h/disk.img")

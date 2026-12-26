@@ -46,6 +46,7 @@ from pathlib import Path
 import pytest
 
 from pixie import flash
+from pixie.catalog._store import CatalogStore
 
 pytestmark = pytest.mark.integration
 
@@ -490,3 +491,82 @@ def test_execute_url_unknown_format_raises(loop_target: Path) -> None:
     plan = flash.make_plan(img, flash.probe_target(loop_target))
     with pytest.raises(flash.FlashError, match="cannot flash"):
         flash.execute_plan(plan)
+
+
+# ---- wizard flash of an entry from pixie's own catalog.toml ------------
+
+
+@pytest.fixture
+def pixie_catalog_server(tmp_path: Path) -> Iterator[tuple[str, CatalogStore]]:
+    """Pixie's catalog routes over real HTTP, with a store in ``tmp_path``."""
+    import socket
+
+    import uvicorn
+    from fastapi import FastAPI
+
+    from pixie.catalog._routes import router
+
+    state = tmp_path / "state"
+    state.mkdir()
+    store = CatalogStore(state)
+    app = FastAPI()
+    app.include_router(router)
+    app.state.catalog_store = store
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning"))
+    t = threading.Thread(target=server.run, daemon=True)
+    t.start()
+    deadline = time.monotonic() + 10
+    while not server.started and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert server.started, "uvicorn did not start"
+    try:
+        yield f"http://127.0.0.1:{port}", store
+    finally:
+        server.should_exit = True
+        t.join(timeout=10)
+
+
+@requires_loop
+@pytest.mark.parametrize("name", ["nosi disk (x86_64)", "debian-13.img.gz"])
+@pytest.mark.parametrize("fmt", ["img", "img.gz", "img.zst", "img.xz"])
+def test_wizard_flashes_an_entry_from_pixie_catalog(
+    fmt: str,
+    name: str,
+    raw_img: Path,
+    raw_bytes: bytes,
+    loop_target: Path,
+    http_base: str,
+    tmp_path: Path,
+    pixie_catalog_server: tuple[str, CatalogStore],
+) -> None:
+    """The live-env wizard reads ``<server>/catalog.toml``, probes the
+    picked entry with its declared sha256 and flashes it, as
+    ``PixieTui`` does. Pixie stores a compressed source decompressed, so
+    the flash must verify against the bytes pixie serves, in the format
+    pixie declares even when the entry name ends in another extension."""
+    from pixie.catalog._fetcher import fetch
+    from pixie.catalog._schema import CatalogEntry
+    from pixie.tui._app import load_catalog_from_source
+
+    if fmt != "img" and shutil.which(_FMT_TOOL[fmt]) is None:
+        pytest.skip(f"{_FMT_TOOL[fmt]} not installed")
+    src = raw_img
+    if fmt != "img":
+        src = tmp_path / f"src.{fmt}"
+        _compress(raw_img, fmt, src)
+    server, store = pixie_catalog_server
+    store.upsert(CatalogEntry(name=name, src=f"{http_base}/{src.name}", format=fmt))
+    entry = store.get_entry(name)
+    assert entry is not None
+    fetch(entry, store)
+
+    images, problems = load_catalog_from_source(f"{server}/catalog.toml")
+    assert problems == []
+    (image,) = images
+    assert image.url is not None
+    assert image.sha is not None
+    img = flash.probe_image_url(image.url, format_hint=image.fmt, expected_sha=image.sha)
+    _flash_and_verify(flash.make_plan(img, flash.probe_target(loop_target)), loop_target, raw_bytes)

@@ -47,6 +47,21 @@ operator-facing summary.
 
 ### Fixed
 
+- **The live-env wizard flashes compressed images from pixie's catalog.**
+  Picking an `img.gz`, `img.zst` or `img.xz` entry with an `http(s)://`
+  source from `<server>/catalog.toml` always failed with an integrity
+  error: the catalog gave the upstream URL with the sha256 of the
+  decompressed bytes pixie stores, and the flash hashed the compressed
+  download. `catalog.toml` now gives each fetched disk image's URL on
+  pixie's `/b/` route, on the host and port the wizard used to load the
+  catalog, with the format of the stored bytes (`img` for a source pixie
+  decompressed), as the PXE flash plan does. An `oras://` entry is now
+  flashed from pixie's copy as well, not pulled from the registry again.
+  Behind a reverse proxy, the proxy must pass the original `Host` header
+  for those URLs to be reachable; see the deployment docs. A declared
+  format the flash supports now takes precedence over the URL's file
+  name, so an entry named like `debian.img.gz`, which pixie serves
+  decompressed, is no longer piped through `gzip -d`.
 - **A URL flash that cannot write the target disk says so.** When `dd`
   failed, for example on a target smaller than the image, the live env
   reported a failure of an earlier stage instead: `curl exited 23`,

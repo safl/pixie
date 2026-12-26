@@ -24,9 +24,9 @@ from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field
 
-from pixie._util import now_iso
+from pixie._util import blob_url, now_iso
 from pixie.catalog import _fetcher
-from pixie.catalog._fetcher import FetchError, FetchResult, entry_from_dict
+from pixie.catalog._fetcher import FetchError, FetchResult, entry_from_dict, served_format
 from pixie.catalog._store import CatalogStore
 from pixie.events._kinds import (
     CATALOG_ENTRY_ADDED,
@@ -233,16 +233,33 @@ def catalog_toml(request: Request) -> Response:
     interactive mode but immediately fails catalog-load with a
     404, leaving the operator on an "empty catalog" screen when
     the real problem is a wire mismatch. Emits only fetched entries
-    (those with a ``content_sha256``)."""
+    (those with a ``content_sha256``).
+
+    A disk-image entry's ``src`` and ``format`` name pixie's own blob,
+    as the PXE flash plan does: ``sha256`` is the sha of the stored
+    bytes, which for a compressed source are decompressed, so the
+    upstream file would not verify against it. ``src`` is built on the
+    URL the client used for this request, which it has just reached.
+    An entry whose blob is missing is left out, since its ``src`` would
+    return 404. A netboot bundle keeps its upstream ``src``; its bytes
+    are unpacked, not stored as a blob."""
     store = _get_store(request)
+    base = str(request.base_url)
     lines = ["version = 1", ""]
     for e in store.list_entries():
         if not e.content_sha256:
             continue
+        if e.format == "tar.gz":
+            src, fmt = e.src, e.format
+        elif store.blob_path(e.content_sha256).is_file():
+            src = blob_url(base, e.content_sha256, e.name)
+            fmt = served_format(e.format)
+        else:
+            continue
         lines.append("[[images]]")
         lines.append(f"name = {_toml_str(e.name)}")
-        lines.append(f"src = {_toml_str(e.src)}")
-        lines.append(f"format = {_toml_str(e.format)}")
+        lines.append(f"src = {_toml_str(src)}")
+        lines.append(f"format = {_toml_str(fmt)}")
         if e.arch:
             lines.append(f"arch = {_toml_str(e.arch)}")
         if e.description:
