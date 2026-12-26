@@ -47,6 +47,13 @@ operator-facing summary.
 
 ### Fixed
 
+- **A URL flash that cannot write the target disk says so.** When `dd`
+  failed, for example on a target smaller than the image, the live env
+  reported a failure of an earlier stage instead: `curl exited 23`,
+  `download meter exited -13` or `gzip -d exited -13`, depending on the
+  format and on whether progress was shown. It now reports `dd exited`
+  with the URL and the target. A URL flash whose decompressor cannot
+  start now raises instead of hanging.
 - **`pixie-lab purge` removes nothing while the container may still
   run.** `purge` ignored the result of `compose down` and went on to
   delete `data/`. It now asks podman or docker for a `pixie` container
