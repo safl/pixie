@@ -15,7 +15,7 @@ Workflow:
 1. Copy ``pixie-media/archiso`` (the mkarchiso profile) into a fresh
    ``cijoe/_build/usbboot-pc/profile``.
 2. Build + vendor the pixie CLI tree (``uv build --wheel`` -> ``pip
-   install --target``, pixie-lab + rich + tomlkit) and stage it into the
+   install --target``, pixie-lab + ``CLI_RUNTIME_DEPS``) and stage it into the
    profile's ``airootfs/opt/pixie/lib`` so the live env's stock python3
    runs it (the same vendoring model the nbdboot live-env image uses).
 3. Stamp the pixie-lab version into every ``__PIXIE_VERSION__``

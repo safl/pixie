@@ -13,7 +13,7 @@ Pipeline:
 
 1. ``uv build --wheel`` the current pixie-lab, then assemble a vendored
    CLI tree: ``pip install --target`` the pixie package (``--no-deps``)
-   plus only the pure-Python CLI runtime deps (``rich`` + ``tomlkit``).
+   plus only the pure-Python CLI runtime deps (``CLI_RUNTIME_DEPS``).
    The CLI reaches the server over stdlib ``urllib`` -- NOT httpx -- so
    the heavy fastapi / uvicorn / pydantic base deps are deliberately
    left out. The image's stock ``python3`` runs this tree.
@@ -80,6 +80,11 @@ DEFAULT_CATALOG_SRC = (
 )
 DEFAULT_IMAGE_NAME = "pixie-live-env"
 
+# Installed next to the --no-deps pixie package in the vendored CLI tree.
+# Each ships as a py3-none-any wheel, so it imports under the image's own
+# python3 whatever its minor version.
+CLI_RUNTIME_DEPS = ("rich",)
+
 
 def add_args(parser: ArgumentParser):
     del parser  # no flags; signature kept for cijoe consistency
@@ -124,13 +129,10 @@ def _build_vendored_cli(cijoe, repo_root: Path, build_dir: Path) -> Path | None:
     if err:
         log.error("uv pip install (pixie package, --no-deps) failed")
         return None
-    # The pure-Python CLI runtime deps. rich powers the wizard; tomlkit
-    # backs the catalog round-trip the CLI can reach. Both ship as
-    # ``py3-none-any`` wheels, so they import under the image's own
-    # python3 regardless of its minor version.
-    err, _ = cijoe.run_local(f"uv pip install --target {vendor} --no-compile rich tomlkit")
+    deps = " ".join(CLI_RUNTIME_DEPS)
+    err, _ = cijoe.run_local(f"uv pip install --target {vendor} --no-compile {deps}")
     if err:
-        log.error("uv pip install (rich + tomlkit) failed")
+        log.error("uv pip install (%s) failed", deps)
         return None
     return vendor
 
