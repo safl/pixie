@@ -1,6 +1,6 @@
 """pixie.tui - terminal UI for image inspection and flashing.
 
-Rich-based. No Textual. No event loop. No alt-screen.
+Rich-based. No event loop. No alt-screen.
 
 Each "screen" is a sequence of Rich-rendered Panels followed by a
 ``Prompt.ask`` input. Boring, stable, fast: the screen draws once
@@ -24,19 +24,18 @@ Performance design notes:
     reads the list; on framebuffer console with <30 entries the
     cost of "live filter" isn't worth its complexity.
   * No modal overlays: "confirm before flash" is a panel printed
-    inline, followed by a y/N prompt. Visually identical to the
-    operator (one focused question at a time); zero alt-screen
+    inline, followed by a prompt that takes a typed ``yes``. The
+    operator sees one focused question at a time, with no alt-screen
     overhead.
 
-Catalog sources (same as the old Textual UI):
+Catalog sources:
 
   * Local image-root (always scanned).
   * Optional ``--catalog SOURCE`` overlay (local TOML, http(s),
     or oras://).
 
-PXE-interactive use: ``--catalog http://pixie:8080/catalog.toml``
-plus ``--mac <MAC>`` so the TUI POSTs ``/pxe/<mac>/status`` after a
-flash (derived from the catalog URL's scheme+host).
+With ``--mac``, the TUI POSTs ``/pxe/<mac>/status`` to ``--server``
+after a flash, and ``--catalog`` is ignored.
 
 Public surface exposed by the module:
 
@@ -46,9 +45,6 @@ Public surface exposed by the module:
     ``post_pxe_status(...)``, ``post_inventory(...)`` helpers.
   * ``_format_mib``, ``_parse_size_to_bytes`` formatters.
   * ``_WizardStage`` enum.
-
-Pure-rich + stdlib; the module deliberately does not import
-textual so a live env can skip that dependency.
 """
 
 from __future__ import annotations
@@ -93,8 +89,7 @@ from pixie import tui_catalog as _catalog
 from pixie.tui import DEFAULT_SERVER as _DEFAULT_SERVER
 
 # ---------------------------------------------------------------------------
-# Public-API helpers (preserved across the textual -> rich rewrite so
-# external callers + the test suite's model layer don't have to change).
+# Stages, catalog rows and the helpers that do not use the console.
 # ---------------------------------------------------------------------------
 
 
@@ -344,13 +339,10 @@ def collect_lshw(*, timeout: float = 30.0) -> object | None:
     return parsed
 
 
-# v0.46 stopped publishing a pixie-side catalog.toml mirror and pointed
-# pixie at the upstream image-builder (``refenv/nosi``); the wizard's
-# ``[d] default`` shortcut tracks the same source so both consumers
-# resolve to one catalog. Points at pixie's curated catalog (the
+# The wizard's ``[d] default`` shortcut: pixie's curated catalog (the
 # netboot-capable nosi subset) shipped as a pixie release asset, so the
-# live-env wizard defaults to the same known-good set the appliance
-# seeds -- not the full upstream nosi catalog.
+# live-env wizard defaults to the same set the appliance seeds rather
+# than the full upstream nosi catalog.
 _PIXIE_DEFAULT_CATALOG_URL = "https://github.com/safl/pixie/releases/latest/download/catalog.toml"
 # The full upstream nosi catalog (every flashable variant incl freebsd +
 # the desktop/proxmox/rpios shapes). Mirrors NOSI_CATALOG_URL in
@@ -467,8 +459,9 @@ class _State:
 
 def _list_local_images(image_root: Path) -> list[_TuiImage]:
     """Local image-root scan -> TUI rows. Each file with a recognised
-    image extension (``.qcow2`` / ``.img`` / ``.img.{gz,zst,xz,bz2}`` /
-    ``.iso`` / ``.iso.gz``) surfaces as a local row (path-bearing).
+    image extension (``.qcow2`` / ``.img`` / ``.img.{gz,zst,xz,bz2}``,
+    the extensions :func:`pixie.images.list_images` recognises) surfaces
+    as a local row (path-bearing).
     Catalog entries (the pixie's remote images, oras://, http://)
     overlay on top via ``--catalog URL`` -- they are NOT discovered on
     the local filesystem; the PIXIE_IMAGES partition is plain local
@@ -574,7 +567,9 @@ class PixieTui:
             - ``plan.mode == "interactive"`` -> interactive wizard with
               the catalog the server suggests
             - ``plan.mode == "inventory"`` -> post disk inventory, then
-              reboot (boot_mode=pixie-inventory; next contact serves the ipxe-exit chain)
+              reboot (boot_mode=pixie-inventory; once pixie holds the
+              inventory, the next PXE boot is served the iPXE exit
+              script by ``PlanRenderer.render`` and boots the local disk)
             - ``plan.mode == "exit"``    -> exit cleanly (nothing to do
               from pixie's side; the firmware falls through to its
               native boot order and picks the next bootable device)
@@ -722,9 +717,9 @@ class PixieTui:
             if plan_action == "inventory":
                 # boot_mode=pixie-inventory: the box booted the live env
                 # only to (re)report its disks. Post inventory
-                # synchronously so it lands, then reboot -- the next PXE
-                # contact (saw_flasher_boot armed by the /boot fetch)
-                # serves the ipxe-exit chain to boot the local disk.
+                # synchronously so it lands, then reboot. Once pixie holds
+                # the inventory, the next PXE boot is served the iPXE exit
+                # script (``PlanRenderer.render``) and boots the local disk.
                 # No wizard, no flash.
                 self._console.print(
                     Panel(
@@ -868,7 +863,11 @@ class PixieTui:
         4. POST ``/pxe/<mac>/status`` with ``status=done`` to the pixie.
         5. Reboot.
 
-        On any failure: prints a red Panel + exits non-zero, no reboot.
+        On any failure: prints a red Panel, POSTs ``status=failed``, and
+        returns a non-zero code without rebooting; the caller then opens
+        the interactive wizard. When the flash itself fails or is
+        cancelled, ``_screen_flash_running`` waits for Enter before
+        returning, so the POST follows the keypress.
         Uses the same screens/panels the interactive wizard uses, so
         operator-visible chrome is identical between scripted +
         interactive runs.
@@ -883,8 +882,8 @@ class PixieTui:
         # pixie entered auto-flash mode rather than the wizard.
         _emit_console_marker("pixie: auto-flash starting")
 
-        # Pre-fill wizard state from plan-fetched values. ``--image``
-        # accepts a path or URL; ``_TuiImage`` keys differ.
+        # Pre-fill wizard state from plan-fetched values. The plan's
+        # ``image`` is a path or a URL; ``_TuiImage`` keys differ.
         image_arg = self._auto_image
         if "://" in image_arg:
             self._state.selected_image = _TuiImage(
@@ -913,7 +912,7 @@ class PixieTui:
             all_disks = disks.list_disks()
         except (FileNotFoundError, subprocess.SubprocessError, OSError) as exc:
             self._console.clear()
-            self._print_header(stage=3, title="Auto-flash: disk lookup failed")
+            self._print_header(stage=3)
             self._console.print(
                 Panel(
                     f"[{_DANGER}]lsblk failed: {exc}[/]",
@@ -937,7 +936,7 @@ class PixieTui:
                 break
         if matched is None:
             self._console.clear()
-            self._print_header(stage=3, title="Auto-flash: target disk not found")
+            self._print_header(stage=3)
             visible = (
                 ", ".join(
                     f"{d.get('path')} (serial={d.get('serial')!r})"
@@ -963,10 +962,10 @@ class PixieTui:
             return 2
         self._state.selected_disk = matched
 
-        # Probe + plan (same code path the interactive screen 4
-        # uses). Errors surface as a red Panel and a non-zero exit.
+        # Probe + plan (same code path the interactive stage 4
+        # uses). Errors surface as a red Panel and a non-zero return.
         self._console.clear()
-        self._print_header(stage=4, title="Auto-flash: probing")
+        self._print_header(stage=4)
         plan_or_error = self._probe_and_plan(
             self._state.selected_image,
             Path(str(matched.get("path"))),
@@ -1041,7 +1040,7 @@ class PixieTui:
         switch source mid-session.
         """
         self._console.clear()
-        self._print_header(stage=1, title="Pick an image source")
+        self._print_header(stage=1)
         self._console.print(
             Panel(
                 f"[{_ACCENT}]d[/]  load pixie's [bold]default[/] catalog "
@@ -1113,7 +1112,7 @@ class PixieTui:
         _emit_console_marker("pixie: wizard select_image", local_tty=False)
         self._refresh_images()
         self._console.clear()
-        self._print_header(stage=2, title="Pick an image to flash")
+        self._print_header(stage=2)
         if self._state._images:
             self._print_image_table(self._state._images)
         else:
@@ -1149,14 +1148,14 @@ class PixieTui:
         return "continue"
 
     def _screen_select_disk(self) -> str:
-        """Stage 2: pick a disk.
+        """Stage 3: pick a disk.
 
         Refreshed every entry to catch hotplug. Filtered to block
         devices of type ``disk`` (skips loop / ram / partitions).
         """
         self._refresh_disks()
         self._console.clear()
-        self._print_header(stage=3, title="Pick a target disk")
+        self._print_header(stage=3)
         if self._state._disks:
             self._print_disk_table(self._state._disks)
         else:
@@ -1203,7 +1202,7 @@ class PixieTui:
         return "continue"
 
     def _screen_confirm_flash(self) -> str:
-        """Stage 3: probe image + target, render plan, y/N confirm.
+        """Stage 4: probe image + target, render plan, typed-``yes`` confirm.
 
         Probing runs synchronously with a Rich Status spinner so
         the operator sees something during the 1-3s of subprocess
@@ -1215,7 +1214,7 @@ class PixieTui:
 
         disk_path = Path(str(disk.get("path") or disk.get("name") or ""))
         self._console.clear()
-        self._print_header(stage=4, title="Confirm flash plan")
+        self._print_header(stage=4)
 
         # Probe both ends with a spinner so the screen isn't blank
         # during the lsblk + qemu-img info round-trips.
@@ -1296,7 +1295,7 @@ class PixieTui:
         next ``stage()`` returns REBOOT_OR_DONE.
         """
         self._console.clear()
-        self._print_header(stage=4, title="Flashing...")
+        self._print_header(stage=4)
 
         progress = Progress(
             TextColumn("[bold]{task.description}"),
@@ -1326,9 +1325,10 @@ class PixieTui:
             # leave ``total=None`` so Rich's BarColumn draws the
             # pulsing scanner block; the bytes-human counter shows
             # the running write count so the operator can still see
-            # the disk is being written. The download bar IS
-            # determinate (Content-Length is reliable) and gets added
-            # lazily on the first ``downloading_progress`` event so
+            # the disk is being written. The download bar is
+            # determinate for ``oras://`` sources, whose manifest gives
+            # the layer size, and indeterminate for plain http(s). It
+            # is added lazily on the first ``downloading_progress`` event so
             # local-file flashes do not show a permanently-empty
             # network bar.
             task_id = progress.add_task(
@@ -1340,15 +1340,12 @@ class PixieTui:
 
             # SoL-friendly milestone markers. The Rich progress bars
             # above are rendered to /dev/tty1 (the framebuffer VT) and
-            # invisible to an operator watching via IPMI SoL or
-            # following journalctl. The milestone emitter writes plain
-            # ``pixie: download NN%`` / ``pixie: write NN%`` lines via
-            # /dev/kmsg at 25/50/75/100 crossings so the same operator
-            # gets at most four heartbeats per stage on whichever
-            # serial console the kernel is registered with. Skipped
-            # silently when the total is unknown (some write paths
-            # can't pre-compute decompressed size); the ``starting``
-            # and ``flash complete; rebooting`` bookends still fire.
+            # invisible to an operator watching via IPMI SoL. The
+            # milestone emitter writes plain ``pixie: download NN%`` /
+            # ``pixie: write NN%`` lines to /dev/console at 25/50/75/100
+            # crossings, so an operator on IPMI SoL gets at most four
+            # lines per stage on the serial console. Nothing is written
+            # for a stage whose total is unknown (see ``_MilestoneEmitter``).
             download_emitter = _MilestoneEmitter("download")
             write_emitter = _MilestoneEmitter("write")
 
@@ -1498,15 +1495,14 @@ class PixieTui:
             self._pause_for_ack()
 
     def _screen_reboot_or_done(self) -> str:
-        """Stage 4: flash succeeded. Offer reboot.
+        """Stage 5: flash succeeded. Offer reboot.
 
-        Esc / ``b`` from here goes back to Stage 2 (same disk, pick
-        again) so the operator can flash another disk with the same
-        image without re-selecting the image. Full reset happens on
-        a further ``b``.
+        Esc / ``b`` from here goes back to stage 3 with the image kept,
+        so the operator can flash another disk with the same image
+        without re-selecting the image.
         """
         self._console.clear()
-        self._print_header(stage=5, title="Flash complete -- ready to reboot")
+        self._print_header(stage=5)
         d = self._state.selected_disk or {}
         disk_brief = f"{d.get('path', '?')} ({d.get('size', '?')} {d.get('model') or ''})".strip()
         self._console.print(
@@ -1557,7 +1553,7 @@ class PixieTui:
         screen rather than crashing.
         """
         self._console.clear()
-        self._print_header(stage=1, title="Switch catalog source")
+        self._print_header(stage=1)
         self._console.print(
             Panel(
                 f"Current source: [{_PRIMARY}]{self._state.catalog_source or '(local only)'}[/]\n\n"
@@ -1584,35 +1580,29 @@ class PixieTui:
 
     # ---------- rendering helpers -------------------------------------
 
-    def _print_header(self, *, stage: int, title: str) -> None:
+    def _print_header(self, *, stage: int) -> None:
         """Single Rich-Panel header carrying everything that's "world
         state" for the screen.
 
-        Title (on the top border): ``-={[ pixie vX.Y.Z ]}=-`` -- the
-        decoration that used to live in the standalone ASCII banner.
-        Same two-tone treatment (blue brackets, yellow version) via
+        Title (on the top border): ``-={[ pixie vX.Y.Z ]}=-``, in a
+        two-tone treatment (blue brackets, yellow version) via
         Rich markup; the Panel itself uses ``border_style=_PRIMARY``
         so the box-drawing renders blue. Rich's ``safe_box`` falls
         back to ASCII frames on dumb / monochrome terminals.
 
         Body lines:
 
-        * ``Steps:`` -- the wizard breadcrumb. Active stage in
+        * ``Steps`` line: the wizard breadcrumb. Active stage in
           accent yellow + bold, others muted. The active-step
           highlight tracks the ``stage`` arg.
-        * ``image_root:`` -- always shown.
-        * ``catalog:`` -- always shown; reads ``local only``
-          (italic) when no ``--catalog`` source is set.
-        * ``mac:`` -- shown only when set (PXE-driven runs).
+        * ``image_root`` line: always shown.
+        * ``catalog`` line: always shown; reads ``local only``
+          (italic) when ``catalog_source`` is unset.
+        * ``mac`` line: shown only when set (PXE-driven runs).
 
-        The per-screen ``title`` is NOT rendered here -- it surfaces
-        attached to the leader on the prompt line
-        (``> <title>: _``, via :meth:`_render_prompt_line`). The
-        arg is kept on this method for symmetry with the call
-        sites; every screen passes the same title to both this
-        method and the prompt builder.
+        The per-screen title is on the prompt line, from
+        :meth:`_render_prompt_line`.
         """
-        del title  # surfaced near the prompt instead
         labels = ("Catalog", "Image", "Disk", "Flash", "Reboot")
 
         # Steps breadcrumb with active-step highlight.
@@ -1751,9 +1741,7 @@ class PixieTui:
         self._console.print()
 
     def _print_flash_plan(self, plan: flash.FlashPlan, errors: list[str]) -> None:
-        """Rich rendering of the plan -- replaces the
-        FlashConfirmScreen modal's body.
-        """
+        """Print the flash plan and any validation errors as a Panel."""
         image_lines = [
             f"  image:        {plan.image.url or plan.image.path}",
             f"  format:       {plan.image.format or '?'}",
@@ -1778,10 +1766,8 @@ class PixieTui:
         body = "[bold]Image[/]\n" + "\n".join(image_lines)
         body += "\n\n[bold]Target[/]\n" + "\n".join(target_lines)
         if errors:
-            # Show WHY it was rejected -- the caller passes the reasons
-            # but the panel used to drop them, leaving the operator with
-            # a bare "rejected" and no clue (e.g. mounted partitions /
-            # image-too-big / unrecognised format).
+            # List the rejection reasons (mounted partitions, image too
+            # big, unrecognised format) so the operator knows what to fix.
             body += f"\n\n[bold {_DANGER}]Rejected:[/]\n" + "\n".join(f"  - {e}" for e in errors)
         else:
             # A flash is an irreversible whole-disk overwrite. Say so, in
@@ -2130,9 +2116,9 @@ class PixieTui:
         """Post the disk inventory and block until it completes (or
         fails), so a ``mode=inventory`` boot doesn't reboot before
         pixie has the disks. Best-effort (the box reboots either way),
-        but the outcome is printed to the console so a failed post isn't
-        invisible -- a silent swallow here used to leave operators with
-        a box that re-armed the ipxe-exit chain yet reported no disks."""
+        but the outcome is printed to the console: if no inventory
+        reached pixie, the machine's next PXE boot runs the inventory
+        again, and the printed error is the only record of why."""
         if self._state.pxe_done_base is None or self._state.mac is None:
             return
         base = self._state.pxe_done_base
@@ -2211,9 +2197,9 @@ def _emit_console_marker(line: str, *, local_tty: bool = True) -> None:
     Three sinks, each best-effort (any can be missing or
     unwritable on a workstation run):
 
-    * ``stderr`` -- the operator-facing path; appears on /dev/tty1
+    * ``stderr``: the operator-facing path; appears on /dev/tty1
       under the service, on the terminal under a bare ``pixie`` run.
-    * ``/dev/kmsg`` -- the kernel log device. Writes here go
+    * ``/dev/kmsg``: the kernel log device. Writes here go
       through ``printk`` which broadcasts to ALL registered
       consoles regardless of which one /dev/console happens to
       resolve to. This is the one the chain test actually needs
@@ -2221,17 +2207,14 @@ def _emit_console_marker(line: str, *, local_tty: bool = True) -> None:
       Linux's preferred-console-vs-/dev/console picks an
       unexpected sink. Prefixed with a syslog priority so kmsg
       accepts it as a single line.
-    * ``/dev/console`` -- the historical path; kept because on a
-      single-serial-console live env it's the most direct route
-      to the captured log and one fewer hop than printk.
+    * ``/dev/console``: the last ``console=`` target; on a
+      single-serial-console live env the most direct route to the
+      captured log.
 
     ``local_tty=False`` skips the stderr + /dev/console sinks and
-    leaves only /dev/kmsg active. Used by the in-flash milestone
-    emitter so its lines don't scramble the Rich Live progress
-    bar painted on the same /dev/tty1 that stderr resolves to
-    under pixie-on-tty1.service. The kmsg path still fans out via
-    ``printk`` to every registered serial console, which is what
-    a SoL / IPMI observer needs.
+    leaves only /dev/kmsg active; ``_screen_select_image`` passes it.
+    The kmsg path still fans out via ``printk`` to every registered
+    serial console, which is what a SoL / IPMI observer needs.
     """
     if local_tty:
         print(line, file=sys.stderr, flush=True)
@@ -2249,18 +2232,21 @@ def _emit_console_marker(line: str, *, local_tty: bool = True) -> None:
 
 
 class _MilestoneEmitter:
-    """Emit a percentage milestone marker once per 25 / 50 / 75 / 100
-    crossing, via :func:`_emit_console_marker`.
+    """Write a percentage milestone line to ``/dev/console`` once per
+    25 / 50 / 75 / 100 crossing.
 
-    The flash progress callback fires many times per second. Calling
-    ``_emit_console_marker`` on every event would flood the kernel log
-    and the SoL stream. This helper fires AT MOST four times per stage
-    (25, 50, 75, 100), at the first event that crosses each boundary.
+    The flash progress callback fires many times per second, and a
+    line on every event would flood the SoL stream. This helper writes
+    at most four lines per stage (25, 50, 75, 100), at the first event
+    that crosses each boundary.
 
-    Skipped silently when the total is unknown (``None`` or ``<= 0``)
-    -- some write paths (gzip, qcow2) can't pre-compute the post-
-    decompression size, so we emit just the ``starting`` / ``complete``
-    bookends in that case. Cheap enough to construct unconditionally.
+    Nothing is written when the total is unknown (``None`` or ``<= 0``).
+    The write total is unknown for ``img.bz2`` and for compressed images
+    fetched from a URL; the download total is unknown for every plain
+    http(s) source, since only an ``oras://`` manifest supplies a size.
+    The download and write stages have separate emitters, so a stage
+    with an unknown total writes no milestone lines and the other stage
+    is unaffected.
     """
 
     def __init__(self, stage: str) -> None:
@@ -2284,20 +2270,12 @@ class _MilestoneEmitter:
             # else, and the chain test still captures it via
             # QEMU's ``-serial file:``.
             #
-            # v0.55.11 routed milestones through /dev/kmsg to
-            # reach all registered consoles, but kmsg goes
-            # through ``printk`` which fans out to /dev/tty0 too.
-            # The kernel timestamp + line text WAS landing on
-            # the framebuffer console, just covered by Rich's
-            # next paint within ~100ms -- invisible to the
-            # operator's eye but enough to displace the
-            # framebuffer cursor by one line. Rich's internal
-            # cursor tracker then thought the top of its render
-            # region was higher than it was, and the next bar
-            # render landed below the prior one. Three milestones
-            # = three stacked bar pairs.
+            # Not through /dev/kmsg: ``printk`` also writes the line
+            # to /dev/tty0, which moves the framebuffer cursor under
+            # Rich's progress bars, so each later bar render lands
+            # one line below the prior one.
             #
-            # Direct /dev/console write skips printk entirely,
+            # A direct /dev/console write skips printk entirely,
             # so /dev/tty0 (and Rich's render region) is never
             # touched. Best-effort: a workstation run without
             # /dev/console writable swallows the OSError.

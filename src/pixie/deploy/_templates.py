@@ -6,9 +6,9 @@ because the substitutions are trivial and shipping a second templating
 layer for three files reads as ceremony.
 
 The compose file emits ONE service on ``--network=host``. The image
-tag is baked in at generation time so ``pixie-lab init`` on a v0.4.0
-CLI pins the container at ``ghcr.io/safl/pixie:0.4.0``; the operator
-can bump manually to track ``:latest`` if they want to.
+tag is set at generation time, so ``pixie-lab init`` from pixie-lab
+X.Y.Z pins the container at ``ghcr.io/safl/pixie:X.Y.Z``; the operator
+can pass ``--image`` or edit the tag later to track ``:latest``.
 """
 
 from __future__ import annotations

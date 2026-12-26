@@ -232,7 +232,7 @@ def _printed(tui: _app.PixieTui, stage: int) -> str:
     assert isinstance(out, io.StringIO)
     out.seek(0)
     out.truncate()
-    tui._print_header(stage=stage, title="test")
+    tui._print_header(stage=stage)
     return out.getvalue()
 
 
