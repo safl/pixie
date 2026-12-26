@@ -2,18 +2,28 @@
 
 Owns the boot-mode dispatch table and the nbdboot resolution:
 
-* ``ipxe-exit``     -> ``ipxe/exit.j2`` unconditionally.
-* ``nbdboot``       -> walk catalog[image_sha] -> netboot_src -> catalog[netboot_src]
-  to find the netboot-bundle catalog entry, use its ``content_sha256``
-  as the artifacts key, ensure an NBD export exists for the disk-image
-  blob, and render ``ipxe/nbdboot.j2`` with the resolved fields. If any
-  step fails (no bound image, netboot bundle not fetched, NBD spawn
-  refused) the renderer emits the ``unavailable.j2`` template with the
-  reason baked into the plan comment.
+* ``ipxe-exit`` -> ``exit.j2``.
+* ``nbdboot-ephemeral`` -> walk catalog[image_sha] -> netboot_src ->
+  catalog[netboot_src] to find the netboot-bundle catalog entry, use its
+  ``content_sha256`` as the artifacts key, ensure an nbdkit export for
+  the disk-image blob, and render ``nbdboot.j2`` with ``persist=False``.
+* ``nbdboot-overlay`` -> the same bundle walk, then serve the bound
+  overlay's qcow2 through qemu-nbd and render ``nbdboot.j2`` with
+  ``persist=True``.
+* :data:`~pixie.machines._store.LIVE_ENV_MODES` -> the ephemeral
+  nbdboot plan for the configured live-env image, or ``exit.j2`` once a
+  one-shot inventory or flash has completed.
 
-The renderer is pure (no side effects) apart from the NBD spawn --
-which is idempotent per (name, blob_path), so a spurious render does
-not accumulate exports.
+When a step fails (no bound image, netboot bundle not fetched, nbdkit or
+qemu-nbd fails to start) the renderer emits ``unavailable.j2`` with the
+reason in the plan comment.
+
+Rendering has side effects. The ephemeral path spawns nbdkit and
+records the export in the exports store. ``nbdboot-overlay`` spawns
+qemu-nbd, attaches the overlay to the machine, detaches the machine from
+any other overlay, and records the port and last-boot time in the
+overlays store. Each spawn is idempotent per export name, so a repeated
+render does not accumulate exports.
 """
 
 from __future__ import annotations
@@ -65,11 +75,8 @@ def overlay_qcow2_path(overlays_dir: Path, alias: str) -> Path:
 DEFAULT_OVERLAY_SIZE = "10G"
 
 # The pixie-* live-env boot modes are the store's
-# :data:`LIVE_ENV_MODES` set; imported rather than re-authored so a
-# new mode added to the store's :data:`pixie.machines._store.BOOT_MODES` frontier can't
-# fall through here silently (which used to render as
-# ``unknown boot_mode``, indistinguishable from an unbounded
-# operator typo).
+# :data:`LIVE_ENV_MODES` set, imported rather than repeated so a mode
+# added to it reaches the live-env branch without an edit here.
 
 
 @dataclass

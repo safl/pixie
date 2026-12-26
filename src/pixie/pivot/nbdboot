@@ -162,7 +162,7 @@ mountroot() {
     # is done, but the kernel commits the capacity change + partition
     # scan asynchronously via a workqueue. Racing partprobe before
     # the capacity event lands leaves /dev/nbd0 sized 0 and produces
-    # NO partition nodes at all (been there). Poll for size > 0
+    # NO partition nodes at all. Poll for size > 0
     # before scanning; give up after ~10s.
     i=0
     while [ "$i" -lt 100 ]; do

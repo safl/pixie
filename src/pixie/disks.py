@@ -32,8 +32,7 @@ def list_disks() -> list[dict[str, Any]]:
         check=True,
         # Bound the call so a stuck IO subsystem (failing disk
         # responding slowly to udev queries) can't hang ``pixie``
-        # indefinitely. 10s is generous; healthy lsblk returns
-        # in <100ms on every box I've tested.
+        # indefinitely.
         timeout=10,
     )
     try:

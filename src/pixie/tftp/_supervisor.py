@@ -81,13 +81,10 @@ class TftpServer:
 
             argv = [
                 self.bin,
-                # ``--foreground`` is essential -- without it,
-                # tftpd-hpa's ``--listen`` mode daemonises (double-forks
-                # + parent exits rc=0) and our supervisor mis-detects
-                # the immediate parent-exit as a startup failure even
-                # though the grandchild is happily bound to udp/69.
-                # Verified live 2026-07-14 on 10.20.30.10 booting a
-                # real UEFI target.
+                # Without ``--foreground``, tftpd-hpa's ``--listen`` mode
+                # daemonises (double-forks and the parent exits rc=0), and
+                # ``TftpServer`` reads the parent's exit as a startup
+                # failure even though the grandchild is bound to udp/69.
                 "--foreground",
                 "--listen",
                 "--address",

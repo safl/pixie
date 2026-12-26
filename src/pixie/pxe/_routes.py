@@ -5,10 +5,15 @@
 * ``GET /pxe/{mac}``: per-machine iPXE plan. Discovery-side write:
   every hit upserts the row (creating on first contact) + refreshes
   ``last_seen_at``.
+* ``GET /pxe/{mac}/plan``: JSON plan the live-env pixie CLI reads
+  after boot to choose between exit, inventory, the wizard and flash.
 * ``POST /pxe/{mac}/inventory``: accepts a JSON body (``{"lshw":
   ..., "disks": [...]}``) from a live-env target that has just
   collected its hardware inventory. Stores the blob on the machine
   row; ``/ui/machines`` renders it.
+* ``GET /machines/{mac}/inventory``: the stored inventory.
+* ``POST /pxe/{mac}/status``: a boot or flash status token from the
+  target, recorded as an event.
 """
 
 from __future__ import annotations
@@ -43,9 +48,10 @@ router = APIRouter()
 
 
 def _client_ip(request: Request) -> str:
-    """Best-effort client IP for ``last_seen_ip``. Trusts
-    ``X-Forwarded-For`` only when the caller is inside pixie's own
-    process (uvicorn), which is fine for LAN + is what bty did too.
+    """Client IP for ``last_seen_ip``: the peer address uvicorn reports.
+
+    uvicorn replaces the peer address with ``X-Forwarded-For`` only when
+    the peer is listed in ``FORWARDED_ALLOW_IPS`` (default 127.0.0.1).
     """
     return (request.client.host if request.client else "") or ""
 
@@ -86,11 +92,11 @@ def _render_context(request: Request) -> RenderContext:
     # (envvars-style pin) -> empty. Known-good values per hardware are
     # documented in docs/src/hardware-quirks.md.
     extra_cmdline = ""
-    # Disk-image content sha the live-env boot modes nbdboot ephemerally
-    # instead of fetching the Debian live-boot squashfs. Same resolution
-    # shape: /ui/live-env override (state.db) -> $PIXIE_LIVE_ENV_IMAGE_SHA
-    # -> empty (empty keeps the squashfs path). Proven on hardware; see
-    # the renderer's _render_live_env.
+    # Content sha of the disk image the live-env boot modes boot over
+    # ephemeral nbdboot. Same resolution shape: /ui/live-env override
+    # (state.db) -> $PIXIE_LIVE_ENV_IMAGE_SHA -> empty (empty renders the
+    # ``unavailable`` plan for the live-env modes). See the renderer's
+    # _render_live_env.
     live_env_image_sha = ""
     settings = getattr(request.app.state, "settings_store", None)
     if settings is not None:
@@ -119,10 +125,10 @@ def pxe_bootstrap(request: Request) -> PlainTextResponse:
 async def pxe_inventory(request: Request, mac: str) -> PlainTextResponse:
     """Accept an inventory JSON body from a live-env target.
 
-    The body shape is what bty-tui (and now pixie-tui) POST after
-    ``lshw -json`` + ``lsblk``: ``{"lshw": <object|list>, "disks":
-    [...]}``. We store the whole thing verbatim; the /ui/machines
-    page renders selected fields, the JSON API returns it as-is."""
+    The body is what the live-env pixie CLI POSTs after ``lshw -json``
+    + ``lsblk``: ``{"lshw": <object|list>, "disks": [...]}``. The store
+    keeps the whole body verbatim; the /ui/machines page renders
+    selected fields, and the JSON API returns it as-is."""
     try:
         canon = normalise_mac(mac)
     except BadMac as exc:
@@ -236,8 +242,7 @@ def pxe_plan(request: Request, mac: str) -> PlainTextResponse:
                 summary=f"{canon}: boot_mode={row.boot_mode}",
                 details={"boot_mode": row.boot_mode},
             )
-    # Always ``text/plain`` per bty's convention; iPXE parses on
-    # bytes, not on Content-Type.
+    # iPXE parses the body as bytes and ignores Content-Type.
     return PlainTextResponse(body, media_type="text/plain")
 
 
@@ -245,11 +250,13 @@ def pxe_plan(request: Request, mac: str) -> PlainTextResponse:
 async def pxe_status(request: Request, mac: str) -> PlainTextResponse:
     """Accept a status token from the target's initrd or live env.
 
-    Pixie's nbdboot initrd + pixie-tui both fire tokens like
-    ``nbdboot.up`` / ``nbdboot.nbd_connect_failed`` / ``nbdboot.die``
-    so an operator watching /ui/events sees the boot flow land or
-    fail. The body carries either ``status=<token>`` in a form or a
-    JSON object -- normalise both to a string.
+    The nbdboot initrd script posts ``nbdboot.*`` tokens such as
+    ``nbdboot.up`` and ``nbdboot.nbd_connect_failed``, and the live-env
+    pixie CLI posts ``done`` after a flash and ``failed`` when an
+    unattended flash cannot start or does not complete, so an operator
+    watching /ui/events sees each boot succeed or fail. The body is a
+    form with ``status=<token>`` or a JSON object; both are normalised
+    to the token string.
     """
     try:
         canon = normalise_mac(mac)
@@ -330,10 +337,6 @@ def pxe_plan_json(request: Request, mac: str) -> dict[str, Any]:
                               ``image_content_sha256`` + a target
                               disk on the machine row).
 
-    The mapping mirrors bty's shape so the ported pixie CLI needs
-    zero cmdline changes. The full mode set is live: ``inventory``
-    (post + reboot), ``exit``, ``interactive`` (drop into the wizard),
-    and ``flash`` (auto-write the bound image to the target disk).
     A ``pixie-flash-once`` machine records ``flashed_at`` when the live
     env POSTs ``status=done`` (see ``POST /pxe/{mac}/status``); a re-PXE
     after a successful flash then serves ``exit`` (here and in the iPXE

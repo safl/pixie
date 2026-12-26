@@ -1,29 +1,19 @@
 """Pixie's initramfs pivot overlay.
 
-Rationale
----------
+The pivot script ``/scripts/nbdboot`` parses ``pixie.nbd`` and
+``pixie.image`` off the kernel cmdline, attaches the root over NBD and
+mounts it at ``/root``: read-only under a tmpfs overlayfs, or read-write
+with ``pixie.persist=1``. initramfs-tools' ``/init`` then pivots into
+``/root``. pixie serves the script as a supplementary initramfs
+(newc-cpio, gzip-compressed) at ``GET /pivot/nbdboot.cpio.gz``, so
+nosi's initrd does not need to carry the script, and changing the
+script needs no nosi rebuild.
 
-The mode-specific pivot script (``/scripts/nbdboot`` -- the one that
-parses ``pixie.nbd``/``pixie.image`` off the kernel cmdline, sets up
-NBD + overlayfs, then pivot_roots) used to be BAKED INTO nosi's
-netboot bundle via pixie-media's live-build hook chain (nosi
-inherits pixie-media). That coupled two projects at the artifact
-level:
-
-* nosi could not publish a "generic" kernel + initrd anyone could
-  netboot for their own purposes without carrying pixie's mode-
-  specific pivot script.
-* Renaming or updating the pivot script required rebuilding every
-  nosi image.
-
-Fix: pixie ships the pivot script here and serves it as a
-supplementary initramfs overlay (newc-cpio, gzip-compressed) at
-``GET /pivot/nbdboot.cpio.gz``. iPXE's ``nbdboot.j2`` template
-loads two ``initrd`` directives -- nosi's own initrd first, then
-this overlay -- and Linux concatenates them; the overlay's
-``/scripts/nbdboot`` wins for the ``boot=nbdboot`` dispatch. Nosi's
-netboot bundle becomes just "kernel + initrd + Debian
-initramfs-tools" -- no pixie flavour.
+The ``nbdboot.j2`` iPXE template puts ``boot=nbdboot`` on the kernel
+cmdline and loads two ``initrd`` directives, nosi's own initrd first
+and this overlay second. Linux unpacks both into one initramfs, so the
+overlay's ``/scripts/nbdboot`` replaces any script of the same name in
+nosi's initrd for the ``boot=nbdboot`` dispatch.
 
 This module owns:
 
@@ -33,18 +23,7 @@ This module owns:
   wraps the script into a ``/scripts/nbdboot`` entry the kernel
   can find at boot.
 
-Downstream state:
-
-- ``pxe/_renderer.py`` emits ``boot=nbdboot`` on the kernel
-  cmdline; the ``nbdboot.j2`` template drops a second ``initrd``
-  directive pointing at :mod:`pixie.web.main`'s
-  ``/pivot/nbdboot.cpio.gz`` route.
-- ``pixie-media`` no longer bakes any pivot script (the dead
-  ``ramboot-init`` live-build variant was retired in PR #62).
-- ``nosi`` renamed its baked dispatch to ``/scripts/nbdboot``; the
-  overlay is now belt-and-braces (nosi's stock dispatch would work
-  on its own), but keeping it in place lets pixie iterate on the
-  pivot logic without a nosi rebuild.
+:mod:`pixie.web.main` serves the ``/pivot/nbdboot.cpio.gz`` route.
 """
 
 from __future__ import annotations

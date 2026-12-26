@@ -1311,10 +1311,9 @@ class PixieTui:
             expand=True,
         )
 
-        # Shared state between the flash worker thread and the
-        # rendering loop. Only the worker writes; the main thread
-        # reads via the Progress callback shim below.
-        shared: dict[str, Any] = {"result": None, "error": None, "stage": "starting"}
+        # The flash worker thread writes its outcome here; the main
+        # thread reads it after joining the worker.
+        shared: dict[str, Any] = {"result": None, "error": None}
 
         with progress:
             # The write bar is always indeterminate. The "total" for
@@ -1358,7 +1357,6 @@ class PixieTui:
                 # thread-safe (Rich's Progress mutex), so direct
                 # updates are fine.
                 nonlocal download_task_id
-                shared["stage"] = ev.event
                 if ev.event == "started":
                     progress.update(task_id, description="starting flash")
                 elif ev.event == "writing":
@@ -1399,10 +1397,6 @@ class PixieTui:
                     progress.update(task_id, description="syncing buffers")
                 elif ev.event == "partprobed":
                     progress.update(task_id, description="partprobed")
-                elif ev.event == "done":
-                    progress.update(task_id, description="done")
-                    if download_task_id is not None:
-                        progress.update(download_task_id, description="downloaded")
                 elif ev.event == "failed":
                     progress.update(task_id, description=f"FAILED: {ev.note}")
                 elif ev.event == "subprocess_log":
