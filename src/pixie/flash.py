@@ -64,12 +64,11 @@ class FlashProgress:
       network-side ``dd`` spliced between ``curl`` and the rest
       of the URL-streaming pipeline. ``bytes_downloaded`` is set
       and ``total_bytes`` carries the **compressed** payload size
-      (curl's Content-Length / oras layer size); compare against
-      ``writing_progress``'s decompressed total to see network
-      throughput separately from disk-write throughput. Only
-      emitted on the URL-streaming flash paths
-      (``_flash_*_from_url``); local-file flashes have no
-      download stage.
+      (the oras layer size; ``None`` for a plain-HTTP source);
+      compare against ``writing_progress``'s decompressed total to
+      see network throughput separately from disk-write throughput.
+      Only emitted on the URL-streaming flash path (``_flash_url``);
+      local-file flashes have no download stage.
     - ``synced``            - kernel buffers flushed.
     - ``partprobed``        - partition table re-read; flash
       hardware-complete.
@@ -680,7 +679,7 @@ def execute_plan(
             # qcow2 path.
             expected_sha = plan.image.expected_sha
             if fmt == "img":
-                _flash_img_from_url(
+                _flash_url(
                     plan.image.url,
                     plan.target.path,
                     progress=progress,
@@ -1418,93 +1417,119 @@ def _verify_digest(expected: str, observed: str | None, url: str) -> None:
         )
 
 
-def _flash_img_from_url(
+def _flash_url(
     url: str,
     target: Path,
+    decompress_cmd: list[str] | None = None,
+    decompress_name: str = "",
     *,
     progress: ProgressCallback | None = None,
     total_bytes: int | None = None,
     cancel: CancelCheck | None = None,
     expected_sha: str | None = None,
 ) -> None:
-    """Stream a raw .img from URL straight to a block device with dd."""
+    """Stream ``url`` to the block device ``target``: ``curl URL |
+    [dd meter] | [tee | sha256sum] | [<decompress_cmd>] | dd of=TARGET``.
+
+    ``decompress_cmd`` reads stdin and writes the raw image to stdout;
+    ``None`` writes the fetched bytes as they are. The digest, an oras
+    layer's own or the catalog's declared ``expected_sha``, covers the
+    fetched bytes, so the tee sits before the decompressor. Tarballs and
+    other multi-file containers must NOT be flashed through here.
+
+    ``total_bytes`` is the denominator of the disk-write bar, which
+    ``dd`` reports in OUTPUT bytes. For a raw image it falls back to the
+    oras layer size. For a compressed one it does not: that is the
+    compressed size, and the bar would overshoot by the compression
+    ratio. The download bar uses the oras layer size; a plain-HTTP
+    source has none.
+
+    When ``progress`` is given, curl's and the decompressor's stderr go
+    through the subprocess-log pump, so ``pixie`` prints their lines
+    above its progress widget;
+    their ``\\r``-only live refresh is skipped by the newline-bound
+    pump.
+    """
     curl_args, resolved_size, oras_digest = _curl_args_for_source(url)
-    # oras refs resolve their own layer digest; a plain-HTTP source
-    # carries the catalog's declared sha instead. Either gates the
-    # tee | sha256sum splice and the post-write verification.
     digest = oras_digest or expected_sha
-    if total_bytes is None:
+    if decompress_cmd is None and total_bytes is None:
         total_bytes = resolved_size
-    # Pipe curl's stderr through the subprocess-log pump so ``pixie``
-    # can surface curl's lines (errors + final status) above its
-    # progress widget. curl's live progress bar uses ``\r``-only
-    # refresh which the newline-bound pump intentionally skips; the
-    # operator sees errors + the end-of-run line, not the noisy
-    # real-time bar.
-    curl_stderr = subprocess.PIPE if progress is not None else None
-    curl_proc = subprocess.Popen(curl_args, stdout=subprocess.PIPE, stderr=curl_stderr)
+    pipeline_stderr = subprocess.PIPE if progress is not None else None
+    curl_proc = subprocess.Popen(curl_args, stdout=subprocess.PIPE, stderr=pipeline_stderr)
     curl_log_pump = _start_subprocess_log_pump(curl_proc, progress, "curl")
-    # Interpose a ``dd`` between curl and the next stage so the
-    # network-side throughput surfaces as a separate progress bar.
-    # ``resolved_size`` (curl's Content-Length / oras layer size) is
-    # the network total even when the decompressed payload is larger.
-    assert curl_proc.stdout is not None
-    dl_proc, dl_pump = _spawn_download_meter(curl_proc.stdout, progress, resolved_size)
+    dl_proc: subprocess.Popen[Any] | None = None
+    dl_pump: threading.Thread | None = None
     tee_proc: subprocess.Popen[bytes] | None = None
     sha_proc: subprocess.Popen[bytes] | None = None
+    decomp_proc: subprocess.Popen[bytes] | None = None
+    decomp_log_pump: threading.Thread | None = None
+    dd_proc: subprocess.Popen[str] | None = None
     observed: str | None = None
     try:
-        # Bytes go curl -> (dl_proc, when progress is on) -> [tee | sha256sum] -> dd.
-        downstream_source = dl_proc.stdout if dl_proc is not None else curl_proc.stdout
-        assert downstream_source is not None
+        assert curl_proc.stdout is not None
+        dl_proc, dl_pump = _spawn_download_meter(curl_proc.stdout, progress, resolved_size)
+        source = dl_proc.stdout if dl_proc is not None else curl_proc.stdout
+        assert source is not None
         if digest is not None:
-            tee_proc, sha_proc = _spawn_hash_tee(downstream_source)
-            dd_stdin = tee_proc.stdout
-        else:
-            dd_stdin = downstream_source
-        stderr = subprocess.PIPE if progress is not None else None
+            tee_proc, sha_proc = _spawn_hash_tee(source)
+            source = tee_proc.stdout
+        if decompress_cmd is not None:
+            decomp_proc = subprocess.Popen(
+                decompress_cmd, stdin=source, stdout=subprocess.PIPE, stderr=pipeline_stderr
+            )
+            decomp_log_pump = _start_subprocess_log_pump(decomp_proc, progress, decompress_name)
+            source = decomp_proc.stdout
         dd_proc = subprocess.Popen(
             ["dd", f"of={target}", "bs=4M", "oflag=direct", "conv=fsync", "status=progress"],
-            stdin=dd_stdin,
-            stderr=stderr,
+            stdin=source,
+            stderr=subprocess.PIPE if progress is not None else None,
             text=True,
         )
-        procs: list[subprocess.Popen[Any]] = [curl_proc, dd_proc]
-        if dl_proc is not None:
-            procs.append(dl_proc)
-        if tee_proc is not None and sha_proc is not None:
-            procs += [tee_proc, sha_proc]
+        procs: list[subprocess.Popen[Any]] = [
+            p for p in (curl_proc, dl_proc, tee_proc, sha_proc, decomp_proc, dd_proc) if p
+        ]
         watchdog = _spawn_cancel_watchdog(procs, cancel)
         pump = _start_dd_progress_thread(dd_proc, progress, total_bytes)
         # Hand the read ends fully to their consumers; closing our copies
         # lets the kernel propagate EOF / SIGPIPE when one end finishes.
-        if curl_proc.stdout is not None:
-            curl_proc.stdout.close()
-        if dl_proc is not None and dl_proc.stdout is not None:
-            dl_proc.stdout.close()
-        if tee_proc is not None and tee_proc.stdout is not None:
-            tee_proc.stdout.close()
+        for proc in (curl_proc, dl_proc, tee_proc, decomp_proc):
+            if proc is not None and proc.stdout is not None:
+                proc.stdout.close()
         dd_rc = dd_proc.wait()
         if sha_proc is not None:
             observed = _read_observed_digest(sha_proc)
-        if pump is not None:
-            pump.join(timeout=2)
-        if dl_pump is not None:
-            dl_pump.join(timeout=2)
-        if watchdog is not None:
-            watchdog.join(timeout=2)
+        for thread in (pump, dl_pump, watchdog):
+            if thread is not None:
+                thread.join(timeout=2)
+    except BaseException:
+        # A stage failed to start or the wait was interrupted. Kill every
+        # started stage: curl would otherwise block on a full pipe and
+        # the waits below would never return.
+        for started in (curl_proc, dl_proc, tee_proc, sha_proc, decomp_proc, dd_proc):
+            if started is not None:
+                started.kill()
+        raise
     finally:
+        if dd_proc is not None:
+            dd_proc.wait()
         curl_rc = curl_proc.wait()
         dl_rc = dl_proc.wait() if dl_proc is not None else 0
         tee_rc = tee_proc.wait() if tee_proc is not None else 0
         sha_rc = sha_proc.wait() if sha_proc is not None else 0
-        if curl_log_pump is not None:
-            curl_log_pump.join(timeout=2)
-    # Cancel takes precedence over non-zero exit codes: SIGTERM
-    # leaves curl/dd with nonzero status which would otherwise be
-    # mis-reported as a transport failure.
+        decomp_rc = decomp_proc.wait() if decomp_proc is not None else 0
+        for thread in (curl_log_pump, decomp_log_pump):
+            if thread is not None:
+                thread.join(timeout=2)
+    # Cancel takes precedence over non-zero exit codes: the SIGTERM the
+    # watchdog sends leaves every stage with a nonzero status, which
+    # would otherwise be misread as a transport or decode failure.
     if cancel is not None and cancel():
         raise FlashCancelled("flash cancelled by operator")
+    # dd first: when dd fails, every stage upstream of it dies of SIGPIPE
+    # or a write error, while an upstream failure only ends dd's input
+    # and dd exits 0.
+    if dd_rc != 0:
+        raise FlashError(f"dd exited {dd_rc} writing {url} -> {target}")
     if curl_rc != 0:
         raise FlashError(f"curl exited {curl_rc} fetching {url}")
     if dl_rc != 0:
@@ -1513,143 +1538,8 @@ def _flash_img_from_url(
         raise FlashError(f"tee exited {tee_rc} fetching {url}")
     if sha_rc != 0:
         raise FlashError(f"sha256sum exited {sha_rc} hashing {url}")
-    if dd_rc != 0:
-        raise FlashError(f"dd exited {dd_rc} writing {url} -> {target}")
-    if digest is not None:
-        _verify_streamed_digest(digest, observed, url)
-
-
-def _flash_compressed_from_url(
-    url: str,
-    target: Path,
-    decompress_cmd: list[str],
-    decompress_name: str,
-    *,
-    progress: ProgressCallback | None = None,
-    total_bytes: int | None = None,
-    cancel: CancelCheck | None = None,
-    expected_sha: str | None = None,
-) -> None:
-    """Pipeline ``curl URL | <decompress_cmd> | dd of=TARGET ...``.
-
-    Generic version of the URL-streaming compressed flash path used
-    by every ``.img.<algo>`` URL writer. ``decompress_cmd`` reads
-    from stdin (no positional file arg).
-
-    Same single-file caveat as ``_flash_compressed``: tarballs and
-    other multi-file containers must NOT be flashed through here.
-
-    Progress denominator note: ``dd`` reports OUTPUT bytes (the
-    decompressed bytes written to the target disk), but the upstream
-    compressed blob's size is generally smaller -- often dramatically
-    so for a sparse raw image. We pass ``total_bytes`` through
-    unchanged: the caller (``probe_image_url`` -> ``ImageInfo
-    .virtual_size_bytes``) supplies the decompressed size when it
-    can derive it, and ``None`` otherwise. We deliberately do NOT
-    fall back to ``_curl_args_for_source``'s ``resolved_size``
-    (the compressed blob size) here -- that mismatch makes the
-    progress bar overshoot to ~6x for highly compressible .img.gz
-    inputs.
-    """
-    curl_args, resolved_compressed_size, oras_digest = _curl_args_for_source(url)
-    # The digest covers the compressed blob: oras resolves its own, a
-    # plain-HTTP source carries the catalog's declared sha. Either gates
-    # the integrity splice.
-    digest = oras_digest or expected_sha
-    # Pipe both curl + decompressor stderr through subprocess-log
-    # pumps. The ``pixie`` wizard prints each line above its progress
-    # widget via Rich's ``console.print`` (which Rich routes around
-    # the live display). Newline-bound reads mean curl's/zstd's CR-only
-    # real-time refresh doesn't fire; only meaningful lines do.
-    pipeline_stderr = subprocess.PIPE if progress is not None else None
-    curl_proc = subprocess.Popen(curl_args, stdout=subprocess.PIPE, stderr=pipeline_stderr)
-    curl_log_pump = _start_subprocess_log_pump(curl_proc, progress, "curl")
-    # Insert a download meter so the operator sees network throughput
-    # separately from the disk-write throughput (especially valuable
-    # here: for compressed images the two numbers differ by the
-    # compression ratio).
-    assert curl_proc.stdout is not None
-    dl_proc, dl_pump = _spawn_download_meter(curl_proc.stdout, progress, resolved_compressed_size)
-    tee_proc: subprocess.Popen[bytes] | None = None
-    sha_proc: subprocess.Popen[bytes] | None = None
-    observed: str | None = None
-    try:
-        # The digest covers the COMPRESSED blob (the oras layer), so
-        # the tee splices between curl (via the download meter, when
-        # active) and the decompressor; it hashes the bytes curl
-        # fetched, not the expanded image.
-        downstream_source = dl_proc.stdout if dl_proc is not None else curl_proc.stdout
-        assert downstream_source is not None
-        if digest is not None:
-            tee_proc, sha_proc = _spawn_hash_tee(downstream_source)
-            decomp_stdin = tee_proc.stdout
-        else:
-            decomp_stdin = downstream_source
-        decomp_proc = subprocess.Popen(
-            decompress_cmd,
-            stdin=decomp_stdin,
-            stdout=subprocess.PIPE,
-            stderr=pipeline_stderr,
-        )
-        decomp_log_pump = _start_subprocess_log_pump(decomp_proc, progress, decompress_name)
-        if curl_proc.stdout is not None:
-            curl_proc.stdout.close()
-        if dl_proc is not None and dl_proc.stdout is not None:
-            dl_proc.stdout.close()
-        if tee_proc is not None and tee_proc.stdout is not None:
-            tee_proc.stdout.close()
-        try:
-            stderr = subprocess.PIPE if progress is not None else None
-            dd_proc = subprocess.Popen(
-                ["dd", f"of={target}", "bs=4M", "oflag=direct", "conv=fsync", "status=progress"],
-                stdin=decomp_proc.stdout,
-                stderr=stderr,
-                text=True,
-            )
-            procs: list[subprocess.Popen[Any]] = [curl_proc, decomp_proc, dd_proc]
-            if dl_proc is not None:
-                procs.append(dl_proc)
-            if tee_proc is not None and sha_proc is not None:
-                procs += [tee_proc, sha_proc]
-            watchdog = _spawn_cancel_watchdog(procs, cancel)
-            pump = _start_dd_progress_thread(dd_proc, progress, total_bytes)
-            if decomp_proc.stdout is not None:
-                decomp_proc.stdout.close()
-            dd_rc = dd_proc.wait()
-            if sha_proc is not None:
-                observed = _read_observed_digest(sha_proc)
-            if pump is not None:
-                pump.join(timeout=2)
-            if dl_pump is not None:
-                dl_pump.join(timeout=2)
-            if watchdog is not None:
-                watchdog.join(timeout=2)
-        finally:
-            decomp_rc = decomp_proc.wait()
-            if decomp_log_pump is not None:
-                decomp_log_pump.join(timeout=2)
-    finally:
-        curl_rc = curl_proc.wait()
-        tee_rc = tee_proc.wait() if tee_proc is not None else 0
-        sha_rc = sha_proc.wait() if sha_proc is not None else 0
-        if curl_log_pump is not None:
-            curl_log_pump.join(timeout=2)
-    # Cancel takes precedence over non-zero exit codes: the SIGTERM
-    # the watchdog sends leaves all three subprocesses with nonzero
-    # status, which would otherwise be misread as a transport /
-    # decode failure.
-    if cancel is not None and cancel():
-        raise FlashCancelled("flash cancelled by operator")
-    if curl_rc != 0:
-        raise FlashError(f"curl exited {curl_rc} fetching {url}")
-    if tee_rc != 0:
-        raise FlashError(f"tee exited {tee_rc} fetching {url}")
-    if sha_rc != 0:
-        raise FlashError(f"sha256sum exited {sha_rc} hashing {url}")
     if decomp_rc != 0:
         raise FlashError(f"{decompress_name} -d exited {decomp_rc} decompressing {url}")
-    if dd_rc != 0:
-        raise FlashError(f"dd exited {dd_rc} writing {url} -> {target}")
     if digest is not None:
         _verify_streamed_digest(digest, observed, url)
 
@@ -1670,7 +1560,7 @@ def _flash_zst_from_url(
     disk. This is the path the PXE-driven ``pixie`` flow uses by
     default since pixie's own target images ship as ``.img.zst``.
     """
-    _flash_compressed_from_url(
+    _flash_url(
         url,
         target,
         ["zstd", "-d", "--stdout"],
@@ -1692,7 +1582,7 @@ def _flash_xz_from_url(
     expected_sha: str | None = None,
 ) -> None:
     """Pipeline ``curl URL | xz -d --stdout | dd of=TARGET ...``."""
-    _flash_compressed_from_url(
+    _flash_url(
         url,
         target,
         ["xz", "-d", "--stdout"],
@@ -1714,7 +1604,7 @@ def _flash_gz_from_url(
     expected_sha: str | None = None,
 ) -> None:
     """Pipeline ``curl URL | gzip -d --stdout | dd of=TARGET ...``."""
-    _flash_compressed_from_url(
+    _flash_url(
         url,
         target,
         ["gzip", "-d", "--stdout"],
@@ -1736,7 +1626,7 @@ def _flash_bz2_from_url(
     expected_sha: str | None = None,
 ) -> None:
     """Pipeline ``curl URL | bzip2 -d --stdout | dd of=TARGET ...``."""
-    _flash_compressed_from_url(
+    _flash_url(
         url,
         target,
         ["bzip2", "-d", "--stdout"],
