@@ -157,6 +157,21 @@ operator-facing summary.
   posted "failed" to pixie, so a machine with nobody at its console
   stayed at "awaiting flash". The live env now posts "failed" first and
   then waits for Enter.
+- **Import no longer marks catalog rows fetched that have no bytes.**
+  A catalog.toml row's `sha256`, `size_bytes` and `fetched_at` were
+  stored as the row's own fetch state. Importing another pixie's
+  `/catalog.toml`, which lists those fields for its fetched entries,
+  showed every row as fetched with nothing on disk. Re-importing a
+  catalog also replaced the fetch state of rows already fetched, so a
+  machine bound to one of them no longer resolved to its image. Import
+  and first-start seeding now never store those fields. A row keeps its
+  fetch state when the catalog lists it with the same `src` and format,
+  or pins the sha the row holds; otherwise the row becomes unfetched and
+  a finished fetch's status is cleared. A fetch that was running when an
+  Import changed the row's `src` or format now fails with "the catalog
+  row was changed or removed during the fetch" instead of recording its
+  bytes on the new source. A disk image's downloaded blob stays on the
+  Images page; a netboot bundle's unpacked files are removed.
 
 - **Deleting a catalog entry's blob no longer breaks overlays or the
   live env.** The catalog's "Delete blob" action checked only bound

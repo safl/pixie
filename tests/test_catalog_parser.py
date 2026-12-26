@@ -365,3 +365,314 @@ def test_import_keeps_the_flash_cookie_under_4_kib(
     details = _import_events(client)[0]["details"]
     assert (len(details["problems"]), details["problem_count"]) == (100, 150)
     assert "first 100 of 150 problem(s)</summary>" in client.get("/ui/events").text
+
+
+_SHA_A = "a" * 64
+_SHA_B = "b" * 64
+
+
+def _entry(client: TestClient, name: str) -> dict[str, Any]:
+    entries = client.get("/catalog").json()["entries"]
+    return next(e for e in entries if e["name"] == name)
+
+
+def _pinned_row(src: str, fmt: str = "img", sha: str = _SHA_B) -> bytes:
+    """One row as another pixie's /catalog.toml lists a fetched entry."""
+    return (
+        f'version = 1\n[[images]]\nname = "x"\nsrc = "{src}"\nformat = "{fmt}"\n'
+        f'sha256 = "{sha}"\nsize_bytes = 123\nfetched_at = "2026-01-01T00:00:00Z"\n'
+    ).encode()
+
+
+_MAC = "aa:bb:cc:dd:ee:01"
+
+
+def _fetched_row(client: TestClient, src: str = "https://e/x.img", fmt: str = "img") -> None:
+    """A fetched row ``x`` with sha _SHA_A that a machine is bound to."""
+    store = client.app.state.catalog_store  # type: ignore[attr-defined]
+    store.upsert(
+        CatalogEntry(
+            name="x",
+            src=src,
+            format=fmt,
+            added_at="t0",
+            netboot_src="https://e/old-bundle",
+            extra={"old_key": "o"},
+        )
+    )
+    store.mark_fetched("x", content_sha256=_SHA_A, size_bytes=7)
+    machines = client.app.state.machines_store  # type: ignore[attr-defined]
+    machines.upsert_binding(_MAC, boot_mode="nbdboot-ephemeral", image_content_sha256=_SHA_A)
+
+
+def _bound_image(client: TestClient) -> dict[str, Any]:
+    image: dict[str, Any] = authed(client).get(f"/machines/{_MAC}/info").json()["binding"]["image"]
+    return image
+
+
+def test_import_of_a_pinned_sha256_leaves_a_new_row_unfetched(
+    client: TestClient, catalog_server: _CatalogServer
+) -> None:
+    catalog_server.body = _pinned_row("https://e/x.img")
+    page = _import(client, catalog_server)
+
+    entry = _entry(client, "x")
+    assert entry["fetched"] is False
+    assert "content_sha256" not in entry
+    assert "size_bytes" not in entry
+    assert "fetched_at" not in entry
+    assert "download the bytes for this entry" in page.text
+
+
+@pytest.mark.parametrize("pinned", [False, True])
+def test_reimport_keeps_the_fetch_state_of_an_unchanged_row(
+    pinned: bool, client: TestClient, catalog_server: _CatalogServer
+) -> None:
+    _fetched_row(client)
+    before = _entry(client, "x")
+    pin = f'sha256 = "{_SHA_B}"\nsize_bytes = 123\n' if pinned else ""
+    catalog_server.body = (
+        'version = 1\n[[images]]\nname = "x"\nsrc = "https://e/x.img"\nformat = "img"\n'
+        f'description = "new"\nnetboot_src = "https://e/new-bundle"\nnew_key = "n"\n{pin}'
+    ).encode()
+    page = _import(client, catalog_server)
+
+    entry = _entry(client, "x")
+    assert entry["content_sha256"] == _SHA_A
+    assert entry["size_bytes"] == 7
+    assert entry["fetched_at"] == before["fetched_at"]
+    assert entry["added_at"] == "t0"
+    assert entry["description"] == "new"
+    assert entry["netboot_src"] == "https://e/new-bundle"
+    assert entry["extra"] == {"new_key": "n"}
+    assert _bound_image(client) == {"sha256": _SHA_A, "name": "x"}
+    assert "Imported 1 source(s) (0 new)." in page.text
+    assert _import_events(client)[0]["details"]["new"] == 0
+
+
+def test_reimport_keeps_the_fetch_state_when_the_toml_pins_the_rows_sha(
+    client: TestClient, catalog_server: _CatalogServer
+) -> None:
+    """Importing a pixie's own /catalog.toml lists a fetched oras:// row
+    under its blob URL and served format, with the row's sha."""
+    _fetched_row(client, src="oras://r/x:latest", fmt="img.gz")
+    blob_url = f"http://pixie/b/{_SHA_A}/x"
+    catalog_server.body = _pinned_row(blob_url, "img", sha=_SHA_A)
+    _import(client, catalog_server)
+
+    entry = _entry(client, "x")
+    assert (entry["src"], entry["format"]) == (blob_url, "img")
+    assert (entry["content_sha256"], entry["size_bytes"]) == (_SHA_A, 7)
+    assert _bound_image(client) == {"sha256": _SHA_A, "name": "x"}
+
+
+@pytest.mark.parametrize(
+    ("src", "fmt"), [("https://e/other.img", "img"), ("https://e/x.img", "img.gz")]
+)
+def test_reimport_clears_the_fetch_state_when_src_or_format_changes(
+    src: str, fmt: str, client: TestClient, catalog_server: _CatalogServer
+) -> None:
+    _fetched_row(client)
+    client.app.state.fetch_states["x"] = {"state": "error", "error": "404"}  # type: ignore[attr-defined]
+    catalog_server.body = _pinned_row(src, fmt)
+    _import(client, catalog_server)
+
+    entry = _entry(client, "x")
+    assert entry["fetched"] is False
+    assert (entry["src"], entry["format"]) == (src, fmt)
+    assert "size_bytes" not in entry
+    assert "fetched_at" not in entry
+    assert entry["added_at"] == "t0"
+    assert "x" not in client.app.state.fetch_states  # type: ignore[attr-defined]
+
+
+def test_reimport_keeps_a_running_fetchs_status(
+    client: TestClient, catalog_server: _CatalogServer
+) -> None:
+    _fetched_row(client)
+    running = {"state": "fetching"}
+    client.app.state.fetch_states["x"] = running  # type: ignore[attr-defined]
+    catalog_server.body = _pinned_row("https://e/other.img")
+    _import(client, catalog_server)
+
+    assert client.app.state.fetch_states["x"] is running  # type: ignore[attr-defined]
+
+
+def test_reimport_keeps_the_fetch_status_of_a_kept_row(
+    client: TestClient, catalog_server: _CatalogServer
+) -> None:
+    _fetched_row(client)
+    status = {"state": "error", "error": "404"}
+    client.app.state.fetch_states["x"] = status  # type: ignore[attr-defined]
+    catalog_server.body = _row(name="x", src="https://e/x.img", format="img")
+    _import(client, catalog_server)
+
+    assert client.app.state.fetch_states["x"] is status  # type: ignore[attr-defined]
+
+
+@pytest.mark.parametrize(
+    ("src", "fmt"), [("https://e/b", "img"), (None, "img.gz")], ids=["src", "format"]
+)
+@pytest.mark.parametrize("pipeline", ["run_fetch", "stream_bytes_to_blob"])
+def test_a_fetch_that_an_import_overtook_fails_and_marks_nothing(
+    pipeline: str, src: str | None, fmt: str, tmp_path: Path
+) -> None:
+    from pixie.catalog._fetcher import FetchError, stream_bytes_to_blob
+    from pixie.catalog._routes import run_fetch
+    from pixie.catalog._store import CatalogStore
+    from tests.test_fetch_progress import _spawn_server
+
+    server, url, _thread = _spawn_server()
+    events: list[str] = []
+    states: dict[str, dict[str, Any]] = {"x": {"state": "fetching"}}
+    try:
+        store = CatalogStore(tmp_path)
+        snapshot = CatalogEntry(name="x", src=url, format="img")
+        store.upsert(snapshot)
+        changed = CatalogEntry(name="x", src=src or url, format=fmt)
+        assert store.import_entry(changed) == "reset"
+        with pytest.raises(FetchError, match="changed or removed during the fetch"):
+            if pipeline == "run_fetch":
+                run_fetch(
+                    name="x",
+                    entry=snapshot,
+                    store=store,
+                    states=states,
+                    log_emit=lambda kind, **kw: events.append(kind),
+                )
+            else:
+                stream_bytes_to_blob(b"bytes", snapshot, store)
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    entry = store.get_entry("x")
+    assert entry is not None
+    assert (entry.src, entry.format, entry.content_sha256) == (changed.src, fmt, "")
+    if pipeline == "run_fetch":
+        assert states["x"]["state"] == "error"
+        assert events == ["catalog.fetch.failed"]
+
+
+@pytest.mark.parametrize("change", ["import", "unfetched"])
+def test_a_fetch_of_a_fetched_row_that_changed_fails(change: str, tmp_path: Path) -> None:
+    """The fetcher's fast path, which returns without downloading when
+    the snapshot is fetched and its blob is on disk, checks the row too:
+    an Import can reset it, and "delete blob but keep the entry" clears
+    its sha."""
+    from pixie.catalog._fetcher import FetchError, stream_bytes_to_blob
+    from pixie.catalog._routes import run_fetch
+    from pixie.catalog._store import CatalogStore
+
+    store = CatalogStore(tmp_path)
+    store.upsert(CatalogEntry(name="x", src="https://e/a.img", format="img"))
+    stream_bytes_to_blob(
+        b"bytes", CatalogEntry(name="x", src="https://e/a.img", format="img"), store
+    )
+    snapshot = store.get_entry("x")
+    assert snapshot is not None and snapshot.is_fetched()
+    if change == "import":
+        store.import_entry(CatalogEntry(name="x", src="https://e/b.img", format="img"))
+    else:
+        store.mark_unfetched("x")
+    events: list[str] = []
+    states: dict[str, dict[str, Any]] = {"x": {"state": "fetching"}}
+    with pytest.raises(FetchError, match="changed or removed during the fetch"):
+        run_fetch(
+            name="x",
+            entry=snapshot,
+            store=store,
+            states=states,
+            log_emit=lambda kind, **kw: events.append(kind),
+        )
+    assert states["x"]["state"] == "error"
+    assert events == ["catalog.fetch.failed"]
+
+
+def test_a_fetch_whose_row_was_deleted_leaves_no_status(tmp_path: Path) -> None:
+    from pixie.catalog._fetcher import FetchError
+    from pixie.catalog._routes import run_fetch
+    from pixie.catalog._store import CatalogStore
+    from tests.test_fetch_progress import _spawn_server
+
+    server, url, _thread = _spawn_server()
+    states: dict[str, dict[str, Any]] = {"x": {"state": "fetching"}}
+    try:
+        store = CatalogStore(tmp_path)
+        snapshot = CatalogEntry(name="x", src=url, format="img")
+        store.upsert(snapshot)
+        store.delete("x")
+        with pytest.raises(FetchError, match="changed or removed during the fetch"):
+            run_fetch(name="x", entry=snapshot, store=store, states=states)
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert states == {}
+
+
+def test_import_of_a_new_row_drops_a_stale_fetch_status(
+    client: TestClient, catalog_server: _CatalogServer
+) -> None:
+    client.app.state.fetch_states["x"] = {"state": "error", "error": "old"}  # type: ignore[attr-defined]
+    catalog_server.body = _row(name="x", src="https://e/x.img", format="img")
+    _import(client, catalog_server)
+
+    assert "x" not in client.app.state.fetch_states  # type: ignore[attr-defined]
+
+
+@pytest.mark.parametrize("shared", [False, True])
+def test_an_overtaken_bundle_fetch_removes_its_unpacked_files(shared: bool, tmp_path: Path) -> None:
+    """The Images page lists blobs only, so an unpacked bundle no row
+    holds would stay on disk with nothing to delete it from."""
+    import hashlib
+
+    from pixie.catalog._fetcher import FetchError, stream_bytes_to_blob
+    from pixie.catalog._store import CatalogStore
+    from tests.test_catalog_api import _tiny_bundle_bytes
+
+    payload = _tiny_bundle_bytes()
+    sha = hashlib.sha256(payload).hexdigest()
+    store = CatalogStore(tmp_path)
+    if shared:
+        store.upsert(CatalogEntry(name="other", src="https://e/o.tgz", format="tar.gz"))
+        store.mark_fetched("other", content_sha256=sha, size_bytes=len(payload))
+    snapshot = CatalogEntry(name="x", src="https://e/a.tgz", format="tar.gz")
+    store.upsert(snapshot)
+    store.import_entry(CatalogEntry(name="x", src="https://e/b.tgz", format="tar.gz"))
+    if shared:
+        store.artifact_dir(sha).mkdir(parents=True)
+    with pytest.raises(FetchError, match="changed or removed during the fetch"):
+        stream_bytes_to_blob(payload, snapshot, store)
+    assert store.artifact_dir(sha).is_dir() is shared
+
+
+def test_import_entry_waits_for_another_processs_write(tmp_path: Path) -> None:
+    """A write committed by another connection between import_entry's
+    read and its write must not be overwritten with the stale row."""
+    import sqlite3
+    import time
+
+    from pixie.catalog._store import CatalogStore
+
+    store = CatalogStore(tmp_path)
+    store.upsert(CatalogEntry(name="x", src="https://e/x.img", format="img"))
+    other = sqlite3.connect(str(store.db_path), timeout=5.0)
+    other.execute("BEGIN IMMEDIATE")
+    other.execute("UPDATE catalog_entries SET content_sha256 = ? WHERE name = 'x'", (_SHA_A,))
+    outcome: list[str] = []
+    t = threading.Thread(
+        target=lambda: outcome.append(
+            store.import_entry(CatalogEntry(name="x", src="https://e/x.img", format="img"))
+        )
+    )
+    t.start()
+    time.sleep(0.3)
+    assert outcome == []
+    other.commit()
+    other.close()
+    t.join(timeout=5)
+
+    assert outcome == ["kept"]
+    entry = store.get_entry("x")
+    assert entry is not None
+    assert entry.content_sha256 == _SHA_A

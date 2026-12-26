@@ -17,7 +17,9 @@ particular content_sha256, not a memoisation of an origin URL.
 from __future__ import annotations
 
 import sqlite3
+from dataclasses import replace
 from pathlib import Path
+from typing import Literal
 
 from pixie._db import WRITE_LOCK, connect
 from pixie._util import now_iso
@@ -97,31 +99,51 @@ class CatalogStore:
         """Insert or update an entry by name. Uses INSERT OR REPLACE so
         editing an entry doesn't leave orphan rows; a full row write
         is cheap at catalog sizes."""
-        import json as _json
-
         with WRITE_LOCK, connect(self.db_path) as conn:
-            conn.execute(
-                """
-                INSERT OR REPLACE INTO catalog_entries (
-                    name, src, format, arch, description, netboot_src,
-                    content_sha256, size_bytes, fetched_at, added_at,
-                    extra_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    entry.name,
-                    entry.src,
-                    entry.format,
-                    entry.arch,
-                    entry.description,
-                    entry.netboot_src,
-                    entry.content_sha256,
-                    entry.size_bytes,
-                    entry.fetched_at,
-                    entry.added_at,
-                    _json.dumps(entry.extra),
+            _write_row(conn, entry)
+
+    def import_entry(self, entry: CatalogEntry) -> ImportOutcome:
+        """Insert or update an entry read from a catalog TOML.
+
+        A TOML's ``sha256``, ``size_bytes`` and ``fetched_at`` describe
+        bytes on the host that wrote it, so they are never stored. An
+        existing row keeps its own fetch fields, which machines bound to
+        its sha resolve through, when the TOML row has the same ``src``
+        and ``format`` or pins the sha the row already holds. Otherwise
+        its bytes no longer match the row and the row becomes unfetched
+        (``"reset"``). ``added_at`` is kept for an existing row.
+
+        ``BEGIN IMMEDIATE`` takes SQLite's write lock before the SELECT,
+        so a writer in another process cannot change the row between the
+        read and the write."""
+        with WRITE_LOCK, connect(self.db_path) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT * FROM catalog_entries WHERE name = ?", (entry.name,)
+            ).fetchone()
+            old = _row_to_entry(row) if row else None
+            kept = (
+                old
+                if old
+                and (
+                    (old.src, old.format) == (entry.src, entry.format)
+                    or (entry.content_sha256 and entry.content_sha256 == old.content_sha256)
+                )
+                else None
+            )
+            _write_row(
+                conn,
+                replace(
+                    entry,
+                    content_sha256=kept.content_sha256 if kept else "",
+                    size_bytes=kept.size_bytes if kept else 0,
+                    fetched_at=kept.fetched_at if kept else "",
+                    added_at=old.added_at if old else entry.added_at,
                 ),
             )
+        if old is None:
+            return "new"
+        return "kept" if kept else "reset"
 
     def delete(self, name: str) -> bool:
         """Remove an entry by name. Returns True iff a row was removed.
@@ -154,20 +176,26 @@ class CatalogStore:
         *,
         content_sha256: str,
         size_bytes: int,
-    ) -> None:
+        src: str | None = None,
+        fmt: str | None = None,
+    ) -> bool:
         """Post-fetch update: record content sha + size + timestamp.
-        Failure (no matching row) is silent because the fetch pipeline
-        may race with a concurrent delete; the fetched blob is
-        content-addressed so it's not orphaned in a bad way."""
+        Return False when no row matched: the row was deleted during the
+        fetch, or, with ``src`` and ``fmt``, an Import changed its
+        ``src`` or ``format``, so the fetched bytes are not the row's."""
+        query = (
+            "UPDATE catalog_entries SET content_sha256 = ?, size_bytes = ?, fetched_at = ? "
+            "WHERE name = ?"
+        )
+        params: list[object] = [content_sha256, size_bytes, now_iso(), name]
+        if src is not None:
+            query += " AND src = ?"
+            params.append(src)
+        if fmt is not None:
+            query += " AND format = ?"
+            params.append(fmt)
         with WRITE_LOCK, connect(self.db_path) as conn:
-            conn.execute(
-                """
-                UPDATE catalog_entries
-                SET content_sha256 = ?, size_bytes = ?, fetched_at = ?
-                WHERE name = ?
-                """,
-                (content_sha256, size_bytes, now_iso(), name),
-            )
+            return conn.execute(query, params).rowcount > 0
 
     # ---------- content-addressed storage paths -------------------
 
@@ -190,6 +218,38 @@ class CatalogStore:
                 "SELECT DISTINCT content_sha256 FROM catalog_entries WHERE content_sha256 != ''"
             ).fetchall()
         return {str(r["content_sha256"]) for r in rows}
+
+
+ImportOutcome = Literal["new", "kept", "reset"]
+"""What :meth:`CatalogStore.import_entry` did: added a row, updated a
+row and kept its fetch fields, or updated a row and cleared them."""
+
+
+def _write_row(conn: sqlite3.Connection, entry: CatalogEntry) -> None:
+    import json as _json
+
+    conn.execute(
+        """
+        INSERT OR REPLACE INTO catalog_entries (
+            name, src, format, arch, description, netboot_src,
+            content_sha256, size_bytes, fetched_at, added_at,
+            extra_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            entry.name,
+            entry.src,
+            entry.format,
+            entry.arch,
+            entry.description,
+            entry.netboot_src,
+            entry.content_sha256,
+            entry.size_bytes,
+            entry.fetched_at,
+            entry.added_at,
+            _json.dumps(entry.extra),
+        ),
+    )
 
 
 def _row_to_entry(row: sqlite3.Row) -> CatalogEntry:

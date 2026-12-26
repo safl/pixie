@@ -330,6 +330,13 @@ def fetch(
     """
     # Fast path: already fetched + blob still on disk.
     if entry.is_fetched():
+        current = store.get_entry(entry.name)
+        if current is None or (current.src, current.format, current.content_sha256) != (
+            entry.src,
+            entry.format,
+            entry.content_sha256,
+        ):
+            raise FetchError(_ROW_CHANGED.format(name=entry.name))
         if entry.format == "tar.gz":
             manifest = store.artifact_path(entry.content_sha256, "manifest.json")
             if manifest.is_file():
@@ -427,7 +434,7 @@ def fetch(
     if entry.format in _WHOLE_DISK_IMG_FORMATS:
         _extract_rootfs_if_partitioned(entry, blob_path, progress)
 
-    store.mark_fetched(entry.name, content_sha256=sha256, size_bytes=size)
+    _record_fetch(store, entry, sha256, size)
     return FetchResult(
         name=entry.name,
         content_sha256=sha256,
@@ -441,6 +448,24 @@ def fetch(
 # route serves them as raw ``img``.
 DECOMPRESSED_ON_FETCH = frozenset({"img.gz", "img.zst", "img.xz"})
 _WHOLE_DISK_IMG_FORMATS = DECOMPRESSED_ON_FETCH | {"img"}
+
+
+_ROW_CHANGED = "{name}: the catalog row was changed or removed during the fetch; fetch again"
+
+
+def _record_fetch(store: CatalogStore, entry: CatalogEntry, sha256: str, size: int) -> None:
+    """Record the fetched sha on ``entry``'s row, or raise when the row no
+    longer has the ``src`` and ``format`` this fetch read. A disk image's
+    blob then stays on disk, listed on the Images page; a netboot
+    bundle's artifact directory, which the Images page does not list, is
+    removed unless another row holds its sha."""
+    if store.mark_fetched(
+        entry.name, content_sha256=sha256, size_bytes=size, src=entry.src, fmt=entry.format
+    ):
+        return
+    if entry.format == "tar.gz" and sha256 not in store.content_shas_in_use():
+        shutil.rmtree(store.artifact_dir(sha256), ignore_errors=True)
+    raise FetchError(_ROW_CHANGED.format(name=entry.name))
 
 
 def served_format(fmt: str) -> str:
@@ -690,7 +715,7 @@ def stream_bytes_to_blob(
         if entry.format == "tar.gz" and tmp_path.exists():
             tmp_path.unlink(missing_ok=True)
 
-    store.mark_fetched(entry.name, content_sha256=sha256, size_bytes=size)
+    _record_fetch(store, entry, sha256, size)
     return FetchResult(
         name=entry.name,
         content_sha256=sha256,
