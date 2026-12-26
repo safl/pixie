@@ -142,6 +142,21 @@ def test_seed_event_lists_the_parser_problems(
     ]
 
 
+def test_seed_stores_no_pinned_sha256(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    import pixie.catalog
+
+    body = (
+        b'version = 1\n[[images]]\nname = "a"\nsrc = "https://e/a"\nformat = "img"\n'
+        b'sha256 = "' + b"a" * 64 + b'"\nsize_bytes = 9\n'
+    )
+    monkeypatch.setattr(pixie.catalog, "bundled_catalog_bytes", lambda: body)
+
+    app = _build_app(monkeypatch, tmp_path, seed="1")
+
+    (entry,) = app.state.catalog_store.list_entries()
+    assert (entry.content_sha256, entry.size_bytes, entry.fetched_at) == ("", 0, "")
+
+
 # ---------- the import form defaults to pixie's catalog --------------
 
 

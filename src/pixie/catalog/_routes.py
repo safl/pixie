@@ -59,6 +59,15 @@ def claim_fetch_slot(states: dict[str, dict[str, Any]], name: str) -> bool:
     return True
 
 
+def drop_fetch_state(states: dict[str, dict[str, Any]], name: str) -> None:
+    """Remove ``name``'s fetch status unless a fetch is in flight. Under
+    the lock :func:`claim_fetch_slot` takes, so a fetch that starts
+    between the check and the removal keeps its ``fetching`` marker."""
+    with _FETCH_LOCK:
+        if states.get(name, {}).get("state") != "fetching":
+            states.pop(name, None)
+
+
 def fetch_update_conflicts(state: Any, content_sha256: str) -> tuple[list[str], list[str]]:
     """``(bound_macs, running_export_names)`` that currently consume
     ``content_sha256`` -- the things a re-fetch that shifts the sha would
@@ -377,7 +386,12 @@ def run_fetch(
         # which the API and the UI both call.
         result = _fetcher.fetch(entry, store, progress=_report)
     except FetchError as exc:
-        states[name] = {"state": "error", "started_at": started, "error": str(exc)}
+        if store.get_entry(name) is None:
+            # The row was deleted during the fetch. An error status
+            # would attach to a later row of the same name.
+            states.pop(name, None)
+        else:
+            states[name] = {"state": "error", "started_at": started, "error": str(exc)}
         if log_emit is not None:
             log_emit(CATALOG_FETCH_FAILED, subject_kind="entry", subject_id=name, summary=str(exc))
         raise

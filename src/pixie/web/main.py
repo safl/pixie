@@ -39,7 +39,12 @@ from starlette.middleware.sessions import SessionMiddleware
 
 import pixie
 from pixie.catalog import DEFAULT_CATALOG_URL, NOSI_CATALOG_URL
-from pixie.catalog._routes import claim_fetch_slot, fetch_update_conflicts, run_fetch
+from pixie.catalog._routes import (
+    claim_fetch_slot,
+    drop_fetch_state,
+    fetch_update_conflicts,
+    run_fetch,
+)
 from pixie.catalog._routes import router as catalog_router
 from pixie.catalog._store import CatalogStore
 from pixie.events import EventsLog
@@ -687,7 +692,7 @@ def _seed_catalog_at_startup(app: FastAPI) -> None:
         logging.getLogger(__name__).warning("catalog seed: bundled catalog unreadable: %s", exc)
         return
     for entry in entries:
-        store.upsert(entry)
+        store.import_entry(entry)
     settings.set_value(CATALOG_SEEDED_KEY, "1")
     events = getattr(app.state, "events_log", None)
     if events is not None:
@@ -2740,9 +2745,9 @@ def create_app() -> FastAPI:
         _auth: None = Depends(_require_ui_auth),
     ) -> RedirectResponse:
         """Fetch a catalog TOML from the given URL and upsert every
-        entry :func:`pixie.catalog._schema.parse_catalog_toml` keeps. Existing rows are
-        overwritten by name; unfetched rows stay unfetched (import
-        stages entries only, doesn't fetch bytes). The parser's problems,
+        entry :func:`pixie.catalog._schema.parse_catalog_toml` keeps, through
+        :meth:`pixie.catalog._store.CatalogStore.import_entry`. Import
+        fetches no bytes. The parser's problems,
         such as a dropped row, are listed in the flash message and in the
         event's ``details.problems``."""
         import httpx
@@ -2771,11 +2776,16 @@ def create_app() -> FastAPI:
             set_flash(request, f"Import failed: {str(exc)[:200]}", "danger")
             return RedirectResponse(url="/ui/catalog", status_code=status.HTTP_303_SEE_OTHER)
         store = request.app.state.catalog_store
+        fetch_states = request.app.state.fetch_states
         added = 0
         for entry in entries:
-            if not store.get_entry(entry.name):
-                added += 1
-            store.upsert(entry)
+            outcome = store.import_entry(entry)
+            added += outcome == "new"
+            # A fetch status belongs to the source it was for, and a new
+            # row has none. A running fetch keeps its marker and ends in
+            # an error, since its bytes are not the new source's.
+            if outcome != "kept":
+                drop_fetch_state(fetch_states, entry.name)
         log = getattr(request.app.state, "events_log", None)
         if log is not None:
             log.emit(
