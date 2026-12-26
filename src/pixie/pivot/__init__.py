@@ -37,7 +37,7 @@ Downstream state:
 
 - ``pxe/_renderer.py`` emits ``boot=nbdboot`` on the kernel
   cmdline; the ``nbdboot.j2`` template drops a second ``initrd``
-  directive pointing at :func:`pixie.web.main`'s
+  directive pointing at :mod:`pixie.web.main`'s
   ``/pivot/nbdboot.cpio.gz`` route.
 - ``pixie-media`` no longer bakes any pivot script (the dead
   ``ramboot-init`` live-build variant was retired in PR #62).

@@ -186,12 +186,12 @@ def test_disk_image_blob_end_to_end(client: TestClient, state_dir: Path) -> None
 
 
 def test_catalog_toml_projection_for_pixie_tui_wizard(client: TestClient, state_dir: Path) -> None:
-    """The ported pixie CLI's interactive wizard defaults its catalog
+    """The pixie CLI's interactive wizard defaults its catalog
     source to ``<server>/catalog.toml`` when a ``--mac`` is set (see
-    ``pixie.tui._app._TuiState.__init__``); its parser only reads
+    ``pixie.tui._app.PixieTui.__init__``); its parser only reads
     ``version = 1`` + ``[[images]]``. Assert pixie serves that
-    projection with the expected shape + skips un-downloaded entries
-    (unflashable from the wizard anyway)."""
+    projection with the expected shape + skips entries that are not
+    fetched."""
     from pixie.catalog._fetcher import stream_bytes_to_blob
     from pixie.catalog._schema import CatalogEntry
     from pixie.catalog._store import CatalogStore

@@ -5,8 +5,9 @@ NBD. The bytes come from the catalog blob at
 ``<state_dir>/blobs/<content_sha256>/blob``; the name is a short
 identifier the operator can type + iPXE can reference.
 
-One nbdkit subprocess per export, one TCP port each, one filter chain
-(``--filter=cow``, plus ``--filter=partition`` when the blob has an
-MBR/GPT). Ports are allocated from a base + scan; the assigned port
-lands on the export row so ``GET /exports`` surfaces it.
+One subprocess per export, one TCP port each: nbdkit with
+``--filter=cow`` for an ephemeral export, qemu-nbd on a qcow2 for a
+persistent overlay. Ports are allocated from a base + scan; the
+assigned port lands on the export or overlay row, and ``GET /exports``
+lists the ephemeral exports.
 """

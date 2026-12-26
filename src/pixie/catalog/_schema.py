@@ -31,10 +31,9 @@ from pixie.images import BINDABLE_FORMATS, is_sha256_hex
 
 _log = logging.getLogger(__name__)
 
-# Known scalar-string fields on a catalog entry. Anything else in the
-# TOML gets dropped on write (silently); on read it's kept in
-# ``extra`` so a future pixie can round-trip fields it doesn't yet
-# know about.
+# Known scalar-string fields on a catalog entry. Any key not listed here
+# or consumed by the parser is kept in ``extra`` on read;
+# ``serialise_catalog`` writes back its ``str`` and ``int`` values.
 _KNOWN_STR_KEYS: tuple[str, ...] = (
     "name",
     "src",
@@ -242,7 +241,8 @@ def parse_catalog_toml(
             fetched_at=str(row.get("fetched_at") or ""),
             added_at=str(row.get("added_at") or now_iso()),
         )
-        # Stash anything we haven't consumed so serialize() can round-trip it.
+        # Stash anything we haven't consumed so serialise_catalog() can
+        # round-trip it.
         extra = {
             k: v
             for k, v in row.items()

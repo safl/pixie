@@ -3,7 +3,7 @@
 Single-tenant: one admin password, checked at ``POST /ui/login``. A
 successful login flips ``request.session["pixie_authed"] = True``; the
 session is a server-signed cookie managed by Starlette's
-:class:`SessionMiddleware`, so no DB session table is needed.
+:class:`starlette.middleware.sessions.SessionMiddleware`, so no DB session table is needed.
 
 The password is sourced from ``$PIXIE_ADMIN_PASSWORD`` if set +
 non-empty, otherwise falls back to :data:`DEFAULT_ADMIN_PASSWORD`

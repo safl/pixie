@@ -23,13 +23,9 @@ from pixie._db import WRITE_LOCK, connect
 from pixie._util import now_iso
 from pixie.catalog._schema import CatalogEntry
 
-# SQLite schema. Migrations land as ``CREATE TABLE IF NOT EXISTS`` at
-# ``open_store`` time. Pre-1.0: if a schema change is required and
-# the migration would be complex, we rotate ``state.db`` ->
-# ``state.db.<oldver>.<ts>.bak`` and start clean rather than write
-# migration SQL. Documented ergonomics tradeoff: catalog rows are
-# metadata pointers to blobs on disk, so a lost state.db costs a
-# reimport, not the bytes themselves.
+# SQLite schema, applied as ``CREATE TABLE IF NOT EXISTS`` when the
+# store is constructed. Catalog rows are metadata pointers to blobs
+# on disk, so a lost state.db costs a reimport, not the bytes.
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS catalog_entries (
     name           TEXT PRIMARY KEY,

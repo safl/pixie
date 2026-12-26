@@ -1,21 +1,22 @@
-"""NbdServer: one nbdkit subprocess per registered export.
+"""NbdServer: one NBD server subprocess per registered export.
 
-Port allocation: :attr:`port_base` is scanned upward; a running nbdkit
-holds its port for the export's lifetime. :meth:`reload` diff-syncs the
-running processes against a desired export list (spawn missing, kill
-dropped). :meth:`stop` kills everything.
+:meth:`spawn` runs nbdkit over a read-only blob with a copy-on-write
+filter; :meth:`spawn_qcow2` runs qemu-nbd over a persistent overlay.
+Port allocation: :attr:`port_base` is scanned upward; a running
+server holds its port for the export's lifetime. :meth:`stop` kills
+everything.
 
 Idempotent + thread-safe: :meth:`spawn` on an already-alive export is
 a no-op; :meth:`terminate` on an unknown export is a no-op.
 
-Filter chain:
+nbdkit filter chain:
 * ``--filter=cow`` always. Under nbdkit >= 1.44 this is safe with
   per-connection named exports; earlier nbdkit silently corrupts
   under this combination (the base container image pins ubuntu:26.04
   which ships 1.46 for that reason).
-* ``--filter=partition`` when the blob's boot sector has an MBR/GPT
-  magic. Full-disk images (nosi's ``img.gz`` shape) need this so
-  ``nbd0p1`` shows up; raw filesystem images do not.
+* ``--filter=partition partition=1`` when the served file's boot
+  sector has an MBR/GPT magic, so the target sees partition 1 as
+  ``/dev/nbd0``; raw filesystem images need no filter.
 """
 
 from __future__ import annotations
@@ -59,14 +60,16 @@ def preferred_serve_path(blob_path: Path) -> Path:
     """Return the file the export path should serve.
 
     Pixie's fetch pipeline drops a sibling ``rootfs.raw`` next to
-    every whole-disk blob whose partition 1 could be extracted (see
+    every whole-disk blob whose Linux root partition could be
+    extracted (see
     :func:`pixie.catalog._fetcher._extract_rootfs_if_partitioned`).
-    When that file is present it IS the ext4 partition already, so
-    serving it hands the target a /dev/nbd0 that mounts as ext4 at
-    offset 0 -- no partition filter on nbdkit, no ``--offset`` on
-    qemu-nbd. Fall back to the whole-disk blob for pre-extract-at-
-    fetch catalog entries (where nbdkit's ``--filter=partition``
-    still gets applied via :func:`file_looks_partitioned`).
+    When that file is present it IS the root partition already, so
+    serving it hands the target a /dev/nbd0 that mounts at offset 0,
+    with no partition filter on nbdkit and no ``--offset`` on
+    qemu-nbd. Fall back to the blob when ``rootfs.raw`` is absent;
+    nbdkit then adds ``--filter=partition partition=1`` if
+    :func:`file_looks_partitioned`, and an overlay qcow2 is backed by
+    the whole-disk blob.
     """
     rootfs = blob_path.parent / "rootfs.raw"
     return rootfs if rootfs.is_file() else blob_path
@@ -89,7 +92,7 @@ def _port_available(bind: str, port: int) -> bool:
 
 
 class NbdServer:
-    """Manages nbdkit subprocesses for a collection of exports.
+    """Manages nbdkit and qemu-nbd subprocesses for a collection of exports.
 
     ``port_base`` is the first port scanned; each spawn takes the
     next free port in a window of :data:`_PORT_SCAN_WIDTH`. The
@@ -139,7 +142,7 @@ class NbdServer:
         design.
 
         The caller creates the qcow2 with ``backing_file =
-        preferred_serve_path(blob)`` so the qcow2 wraps the ext4
+        preferred_serve_path(blob)`` so the qcow2 wraps the root
         partition directly, and no ``--offset`` gymnastics are
         needed here. Returns the allocated TCP port. Raises
         :class:`RuntimeError` on binary/port/file failures."""
@@ -163,9 +166,8 @@ class NbdServer:
         its root to claim the extra space -- the nosi nbdboot mount hook
         does that offline on the persist path.
 
-        Idempotent-ish: raises if ``qcow2_path`` already exists so a
-        caller can distinguish "created" from "was already there" if
-        needed. Callers guard on the existence check before calling.
+        Overwrites an existing ``qcow2_path``; the caller rejects an
+        alias that already has an overlay row.
         """
         if not base_path.is_file():
             raise RuntimeError(f"base blob {base_path!s} does not exist")
@@ -326,13 +328,13 @@ class NbdServer:
         )
 
     def terminate(self, name: str) -> bool:
-        """Kill the nbdkit for ``name``. Returns True iff a process
+        """Kill the NBD server for ``name``. Returns True iff a process
         was actually killed. No-op if the export isn't running."""
         with self._lock:
             return self._terminate_locked(name)
 
     def stop(self) -> None:
-        """Kill every running nbdkit. Called on app shutdown."""
+        """Kill every running NBD server. Called on app shutdown."""
         with self._lock:
             for name in list(self._procs):
                 self._terminate_locked(name)
@@ -360,12 +362,12 @@ class NbdServer:
             self._ports.pop(name, None)
             self._paths.pop(name, None)
 
-        # Prefer the sibling ``rootfs.raw`` when present -- it IS the
-        # ext4 partition already, so the target sees /dev/nbd0 as ext4
+        # Prefer the sibling ``rootfs.raw`` when present: it IS the
+        # root partition already, so the target sees it on /dev/nbd0
         # at offset 0 and nbdkit does not need the partition filter.
-        # Falls back to the whole-disk blob for pre-extract-at-fetch
-        # catalog entries; ``file_looks_partitioned`` decides whether
-        # to apply the filter in that case.
+        # Falls back to the whole-disk blob when no root partition was
+        # extracted; ``file_looks_partitioned`` decides whether to
+        # apply the filter in that case.
         served_path = preferred_serve_path(blob_path)
         if not served_path.is_file():
             raise RuntimeError(f"blob {served_path!s} does not exist")

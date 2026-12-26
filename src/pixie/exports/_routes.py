@@ -1,6 +1,6 @@
 """HTTP routes for the exports surface.
 
-Read routes (``GET /exports``, ``GET /export/{name}``) are OPEN so
+Read routes (``GET /exports``, ``GET /exports/{name}``) are OPEN so
 in-network monitoring can poll without a session. Write routes
 (``POST /exports``, ``DELETE /exports/{name}``) require the pixie
 session cookie.
@@ -79,9 +79,9 @@ def _refresh_row(
     events_log: Any = None,
 ) -> Export:
     """Merge live supervisor state into a stored row before returning
-    it to the operator. Doesn't persist the port -- we do that from
-    the spawn path -- but keeps ``GET /exports`` honest when nbdkit
-    has died out of band."""
+    it to the operator. Writes the row only when it disagrees with
+    the supervisor, so ``GET /exports`` shows an nbdkit that died
+    out of band."""
     port = nbd.port_for(export.name)
     if port is None and export.status == "running":
         # Supervisor lost track: row still says running but no proc.
@@ -139,7 +139,7 @@ def register_export(
 
     Fails with 400 if the catalog blob is missing (operator hit Register
     before Fetch), 409 if the name is already taken, 500 with
-    ``last_error`` set on the row if nbdkit refused to start.
+    ``error`` set on the row if nbdkit refused to start.
     """
     if not _EXPORT_NAME_RE.match(body.name):
         raise HTTPException(

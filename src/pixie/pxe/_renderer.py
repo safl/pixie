@@ -66,7 +66,7 @@ DEFAULT_OVERLAY_SIZE = "10G"
 
 # The pixie-* live-env boot modes are the store's
 # :data:`LIVE_ENV_MODES` set; imported rather than re-authored so a
-# new mode added to the store's :data:`BOOT_MODES` frontier can't
+# new mode added to the store's :data:`pixie.machines._store.BOOT_MODES` frontier can't
 # fall through here silently (which used to render as
 # ``unknown boot_mode``, indistinguishable from an unbounded
 # operator typo).

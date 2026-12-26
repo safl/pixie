@@ -1,8 +1,8 @@
 """FastAPI application factory.
 
-At 0.2.0: skeleton auth + catalog router mounted. The app attaches a
-:class:`pixie.catalog.CatalogStore` and a fetch thread pool onto
-``app.state`` so the routes can find them via a request-scoped dep.
+The app attaches a :class:`pixie.catalog._store.CatalogStore` and a
+fetch thread pool onto ``app.state`` so the routes can find them via a
+request-scoped dep.
 
 Run locally with:
 
@@ -2740,7 +2740,7 @@ def create_app() -> FastAPI:
         _auth: None = Depends(_require_ui_auth),
     ) -> RedirectResponse:
         """Fetch a catalog TOML from the given URL and upsert every
-        entry :func:`parse_catalog_toml` keeps. Existing rows are
+        entry :func:`pixie.catalog._schema.parse_catalog_toml` keeps. Existing rows are
         overwritten by name; unfetched rows stay unfetched (import
         stages entries only, doesn't fetch bytes). The parser's problems,
         such as a dropped row, are listed in the flash message and in the

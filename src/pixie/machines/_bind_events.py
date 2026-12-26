@@ -25,8 +25,8 @@ def delete_machine_row(state: Any, canon: str) -> bool:
     the row, and emit ``machine.deleted``. Returns ``False`` if no row
     existed. ``canon`` must already be a normalised MAC.
 
-    Kept here so the two entry points can't drift -- the UI used to skip
-    the event (and neither path released the overlay hold).
+    Kept here so the API and UI entry points emit the same event and
+    release the overlay hold the same way.
     """
     overlays = getattr(state, "overlays_store", None)
     if overlays is not None:
