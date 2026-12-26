@@ -1,6 +1,6 @@
 """pixie-lab CLI entry.
 
-Subcommands mirror bty-lab's shape to keep operator muscle memory:
+Subcommands:
 
     pixie-lab init [dest]     write compose.yml + envvars + README
     pixie-lab deploy [dest]   init + auto-fill envvars + podman compose up + wait /healthz
@@ -75,7 +75,7 @@ def _emit_files(dest: Path, *, image: str, admin_password: str, force: bool) -> 
 def detect_host_addr() -> str:
     """LAN-facing IP by UDP-connect probe (no packet is sent; the
     kernel just chooses an outbound interface). Falls back to
-    127.0.0.1 when no route is available. Same trick bty uses."""
+    127.0.0.1 when no route is available."""
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     s.settimeout(2)
     try:
@@ -263,7 +263,7 @@ def _confirm(prompt: str, *, assume_yes: bool) -> bool:
     """y/N gate for destructive operations. ``assume_yes`` skips the
     prompt; on a non-TTY stdin without ``assume_yes`` it refuses rather
     than guess, so a purge can't fire unattended just because it was
-    piped. Mirrors bty-lab's purge confirmation."""
+    piped."""
     if assume_yes:
         return True
     if not sys.stdin.isatty():
@@ -384,10 +384,10 @@ def _cmd_deploy(args: argparse.Namespace) -> int:
 
 
 def _cmd_purge(args: argparse.Namespace) -> int:
-    """Tear a deploy back down -- the inverse of ``deploy``. Stops and
-    removes the container; the destructive parts (host state, image,
-    deploy directory) are opt-in flags gated behind a y/N confirmation
-    (skip with ``--yes``). Modelled on bty-lab's purge."""
+    """Tear a deploy back down, the inverse of ``deploy``. After a y/N
+    confirmation (skip with ``--yes``), stops and removes the container;
+    deleting host state, the image or the deploy directory is opt-in
+    through ``--data``, ``--images`` and ``--all``."""
     dest = Path(args.dest).resolve()
     envvars = dest / "envvars"
     data_dir = dest / "data"
@@ -493,7 +493,7 @@ def _cmd_purge(args: argparse.Namespace) -> int:
         rc = _remove_image(tool, image)
 
     # 3. Delete host state. ``data/`` is a bind mount, not a named
-    #    volume, so podman never removes it -- we unlink it ourselves.
+    #    volume, so podman never removes it; purge deletes it here.
     if remove_data and data_dir.exists():
         shutil.rmtree(data_dir)
         print(f"pixie-lab purge: removed {data_dir}", file=sys.stderr)

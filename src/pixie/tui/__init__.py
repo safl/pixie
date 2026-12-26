@@ -1,12 +1,11 @@
 """pixie.tui - the pixie terminal interface.
 
-Module name is historical (Rich-based wizard module); the
-console script is ``pixie``. This module is intentionally
-lightweight: it imports nothing from :mod:`rich` at module level
-so an install without the ``[tui]`` extra can still ``import
-pixie.tui`` for introspection without crashing. The actual Rich-
-based app lives in :mod:`pixie.tui._app`, which is loaded only
-when ``pixie`` is invoked.
+The console script is ``pixie``. This module imports nothing from
+:mod:`rich` at module level, so parsing arguments and printing the
+startup progress lines does not wait for Rich to load, and a broken
+install reports the missing dependency instead of a traceback. The
+Rich-based app lives in :mod:`pixie.tui._app`, which is loaded only
+when ``pixie`` runs.
 """
 
 from __future__ import annotations
@@ -19,10 +18,10 @@ import pixie
 
 # Default ``--server`` value for the wizard. ``pixie`` is the
 # canonical LAN-DNS / mDNS hostname operators are encouraged to point
-# at their pixie server, so ``pixie --mac X`` against a fresh box Just
-# Works without any flags. Owned here (the [tui]-extra-free entry
-# module) so the argparse default and ``PixieTui``'s constructor default
-# can both depend on it without the import dragging in Rich.
+# at their pixie server, so ``pixie --mac X`` against a fresh box needs
+# no ``--server`` flag. Defined here, in the module that does not
+# import Rich, so the argparse default and ``PixieTui``'s constructor
+# default can both use it.
 DEFAULT_SERVER = "pixie"
 
 
@@ -30,12 +29,11 @@ def main(argv: list[str] | None = None, *, prog: str = "pixie") -> None:
     """Console-script entry point for ``pixie``.
 
     Defers loading the Rich-based app until invocation time so a
-    missing ``[tui]`` extra produces a clear "reinstall with extras"
-    message rather than a raw ``ModuleNotFoundError``.
+    missing dependency produces a "reinstall pixie-lab" message
+    rather than a raw ``ModuleNotFoundError``.
 
-    The deploy-bootstrap surface lives in :mod:`pixie.deploy` (the
-    ``pixie-lab init`` console script) so this script stays lean -- one
-    job, one wizard.
+    The deploy commands live in :mod:`pixie.deploy` (the ``pixie-lab``
+    console script).
     """
     parser = argparse.ArgumentParser(
         prog=prog,
@@ -142,8 +140,8 @@ def main(argv: list[str] | None = None, *, prog: str = "pixie") -> None:
     except ImportError as exc:
         print(
             f"{prog} {pixie.__version__}: required dependency is not installed "
-            f"({exc.name or exc}); reinstall with "
-            '`pipx install "pixie-lab[tui]"`',
+            f"({exc.name or exc}); reinstall pixie-lab "
+            "(for example `pipx reinstall pixie-lab`)",
             file=sys.stderr,
         )
         sys.exit(1)
@@ -153,20 +151,18 @@ def main(argv: list[str] | None = None, *, prog: str = "pixie") -> None:
     _progress("starting interface (first paint may take a few seconds)...")
 
     # Lifecycle bookends, broadcast via /dev/kmsg + /dev/console
-    # (the same fanout the chain-test markers + flash milestones
-    # use). The pair lets an operator on IPMI SoL, on the kernel
-    # serial log, or tailing ``journalctl -u pixie-on-tty1`` follow
-    # along regardless of which pixie mode runs (auto-flash from a
-    # plan, interactive wizard, USB-local). The mid-flight
-    # markers (``auto-flash starting``, ``download NN%``,
-    # ``write NN%``, ``flash complete; rebooting``) fire between
-    # these bookends as they always have.
+    # (the same fanout the chain-test markers use). The pair lets an
+    # operator on IPMI SoL, on the kernel serial log, or reading the
+    # kernel log (``journalctl -k``) follow along regardless of which
+    # pixie mode runs (auto-flash from a plan, interactive wizard,
+    # USB-local). The mid-flight markers (``auto-flash starting``,
+    # ``download NN%``, ``write NN%``, ``flash complete; rebooting``)
+    # fire between these bookends.
     #
     # The import lives here, not at module top, because the
     # missing-dep branch above must still produce a clean
-    # "reinstall with extras" message instead of crashing on the
-    # import itself; once we reach this line, ``_app`` is known
-    # to import cleanly.
+    # "reinstall pixie-lab" message instead of crashing on the
+    # import itself; past that branch, ``_app`` is known to import.
     from pixie.tui._app import _emit_console_marker
 
     _emit_console_marker(f"pixie: entered v{pixie.__version__}")
