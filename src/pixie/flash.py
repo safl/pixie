@@ -1,6 +1,6 @@
 """Flash plan: validate that an image can be written to a target disk.
 
-Split into three layers so unit tests don't need to mock anything to
+Split into layers so unit tests don't need to mock anything to
 cover the validation logic:
 
 - ``probe_image`` and ``probe_target`` do the I/O (reading file stats,
@@ -13,11 +13,11 @@ cover the validation logic:
   post-flash provisioning step -- first-boot bring-up belongs in
   the image builder (cloud-init / NoCloud); pixie only writes bytes.
 
-The ``pixie`` wizard calls all four. Tests construct ``ImageInfo`` /
+The ``pixie`` wizard calls all of them. Tests construct ``ImageInfo`` /
 ``TargetInfo`` directly and exercise ``make_plan`` / ``validate_plan``
 without mocks. The probe and write functions have their own targeted
 tests for the subprocess-shelling-out parts; integration tests against
-a real loop device live in ``tests/test_flash_integration.py``.
+a real loop device live in ``tests/integration/test_flash.py``.
 """
 
 from __future__ import annotations
@@ -46,7 +46,7 @@ CancelCheck: TypeAlias = Callable[[], bool]
 
 @dataclass
 class FlashProgress:
-    """One lifecycle event from :func:`execute_plan` / ``cmd_flash``.
+    """One lifecycle event from :func:`execute_plan`.
 
     The ``event`` field is a stable string callers dispatch on. Current
     events:
@@ -72,8 +72,6 @@ class FlashProgress:
     - ``synced``            - kernel buffers flushed.
     - ``partprobed``        - partition table re-read; flash
       hardware-complete.
-    - ``done``              - emitted by ``cmd_flash`` after the
-      flash succeeded.
     - ``failed``            - emitted on any :class:`FlashError`;
       ``note`` carries the exception string. The exception is then
       re-raised.
@@ -728,7 +726,8 @@ def execute_plan(
             else:
                 raise FlashError(f"cannot flash image of format {fmt!r}")
         else:
-            assert plan.image.path is not None  # typer narrows; validate_plan guarantees
+            # The ImageInfo docstring requires exactly one of url and path.
+            assert plan.image.path is not None
             if fmt == "img":
                 _flash_img(
                     plan.image.path,
@@ -856,9 +855,7 @@ def register_uefi_boot_entry(target_disk: Path, *, label: str = "pixie flashed")
     This points the firmware at the ESP's fallback loader:
 
       * creates an entry for ``\\EFI\\BOOT\\BOOTX64.EFI`` on the ESP,
-      * keeps the existing entries (the netboot entry the box just used)
-        FIRST in BootOrder so pixie stays in control on later boots, with
-        the new entry appended,
+      * leaves BootOrder unchanged; the new entry is not added to it,
       * sets BootNext to the new entry so THIS reboot lands on the disk
         regardless of whether the firmware falls through on iPXE exit.
 
@@ -879,13 +876,11 @@ def register_uefi_boot_entry(target_disk: Path, *, label: str = "pixie flashed")
     for num in _boot_entries_with_label(_efibootmgr(), label):
         _efibootmgr(["-b", num, "-B"])
 
-    # ``--create-only`` registers the entry WITHOUT adding it to
-    # BootOrder. We deliberately NEVER rewrite BootOrder: doing so on
-    # server firmware risks dropping the box's real boot entries -- an
-    # earlier version that did ``-o <old_order>,<new>`` stranded an EPYC
-    # box out of UEFI when the old-order parse came back short. Instead
-    # we set only the one-shot ``BootNext``: the firmware consumes it
-    # after a single boot and the standing boot order is left untouched.
+    # ``--create-only`` registers the entry without adding it to
+    # BootOrder. Rewriting BootOrder with ``-o <old_order>,<new>`` removes
+    # entries from the boot order whenever the old-order parse comes back
+    # short. Only the one-shot ``BootNext`` is set: the firmware consumes
+    # it after a single boot and the standing boot order is unchanged.
     _efibootmgr(
         [
             "--create-only",
@@ -899,8 +894,8 @@ def register_uefi_boot_entry(target_disk: Path, *, label: str = "pixie flashed")
             label,
         ]
     )
-    # We just deleted any prior pixie entries, so the entry carrying our
-    # label now is the one we just created.
+    # Prior entries with ``label`` were deleted above, so the entry that
+    # carries ``label`` is the one created here.
     nums = _boot_entries_with_label(_efibootmgr(), label)
     if not nums:
         return f"created UEFI boot entry on {target_disk} (could not confirm BootNext)"
@@ -1257,50 +1252,27 @@ def _flash_qcow2(image: Path, target: Path) -> None:
 
 # ---------- URL-streaming variants -------------------------------------------
 #
-# curl is the HTTP downloader: available on every Debian/Ubuntu/macOS
-# host the project supports, and well-instrumented for progress
-# reporting via ``--progress-bar`` to stderr. The pipelines mirror
-# the local-file flash functions but with curl on the front instead
-# of an open(file).
-
-
-# ``-fsSL``:
-#   -f: fail on HTTP errors (4xx/5xx exit non-zero)
-#   -s: silent (no progress meter, no diagnostic notes)
-#   -S: but still show errors (without this, -s would also silence them)
-#   -L: follow redirects
-# The ``-s`` is deliberate: curl's progress meter is carriage-return-
-# updated, which ``pixie``'s newline-bound subprocess-log pump can
-# only capture as the *initial* zero-state line (followed by silence
-# as the same line gets overwritten in place). Operators saw "all 0"
-# rows above the Rich progress bar; ``-s`` silences that, ``-S``
-# keeps real error lines flowing through.
+# The URL pipelines mirror the local-file flash functions with curl in
+# front instead of an open file.
 #
-# ``--http1.1``: force HTTP/1.1 on every streaming fetch.
+# ``-fsSL``: fail on HTTP 4xx/5xx, silence the progress meter but keep
+# error lines, follow redirects. curl redraws its meter with carriage
+# returns, so the newline-bound subprocess-log pump would emit the
+# meter's two header lines and then nothing until curl exits; in
+# ``_flash_url`` the interposed download ``dd`` reports progress instead.
 #
-# GHCR's blob CDN (pkg-containers.githubusercontent.com) and other OCI
-# registries fronted by HTTP/2-capable CDNs will RST_STREAM a
-# long-running blob transfer once the pre-signed redirect URL's TTL
-# expires, surfacing here as ``curl exited 92`` (CURLE_HTTP2_STREAM)
-# after a roughly fixed number of minutes regardless of bytes
-# transferred. Operators on pixie-usbboot reported this with
-# multi-GiB ``oras://ghcr.io/...`` images that aborted at the same
-# point every retry. HTTP/1.1 transfers are not subject to that
-# framing-layer reset, and HTTP/2 multiplexing buys us nothing for a
-# single large stream-to-dd transfer, so the cost is zero.
+# ``--http1.1``: HTTP/2-capable CDNs in front of OCI registries, GHCR's
+# blob CDN among them, reset a long blob transfer with RST_STREAM when
+# the pre-signed redirect URL expires, and curl exits 92
+# (CURLE_HTTP2_STREAM). HTTP/1.1 is not subject to that reset, and a
+# single stream gains nothing from HTTP/2 multiplexing.
 #
-# NO ``--retry``: every curl invocation here streams into a running
-# ``dd`` pipeline. If curl retries on a transient network failure,
-# it re-fetches from byte 0; those bytes get written to disk a
-# SECOND time, corrupting whatever was already there. Symptom
-# observed on a Supermicro BMC flash: the Rich progress bar
-# repeatedly hit 100% then "reset" as dd kept writing past the
-# image's compressed-size total. For streaming-to-dd the right
-# behaviour is fail-fast -- the operator gets a clean error and
-# can re-flash from scratch instead of seeing a silently-corrupted
-# target. ``--retry`` would only make sense if we also passed
-# ``--continue-at`` and made dd resumable, which is a much bigger
-# refactor for a much rarer win.
+# No ``--retry``: in ``_flash_url`` curl streams into a running ``dd``,
+# and a retry re-fetches from byte 0, so dd would write the image's
+# first bytes a second time past the ones already written. Resuming
+# would need ``--continue-at`` and a resumable dd; a failed flash is
+# re-run from the start instead. ``_flash_qcow2_from_url`` downloads to
+# a temp file with the same flags and reports no download progress.
 _CURL_BASE = ("curl", "-fsSL", "--http1.1")
 
 
@@ -1643,8 +1615,8 @@ def _flash_qcow2_from_url(
     """Download a qcow2 to a temp file, then ``qemu-img convert`` it.
 
     qcow2 is random-access (the converter seeks all over the source),
-    so it cannot stream. We download the whole file to a temp location
-    first and reuse the existing local-qcow2 flash path.
+    so it cannot stream. The whole file is downloaded to a temp
+    location first and flashed through the local-qcow2 path.
     """
     import tempfile
 

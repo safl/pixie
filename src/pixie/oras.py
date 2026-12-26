@@ -46,13 +46,10 @@ is: hit ``https://<host>/token``, take the returned bearer, set
 ``Authorization: Bearer`` on the manifest + blob requests. No
 registry login, no PAT, no secrets shipped.
 
-The token endpoint is built from the URL's host (``ghcr.io`` ->
-``https://ghcr.io/token``), which works for GHCR and any registry
-that follows the same convention. Registries with non-standard auth
-flows (private registries with custom realms, e.g.) would need the
-proper ``WWW-Authenticate`` challenge dance instead -- noted as
-future work; not needed for the homelab / nosi use case this module
-ships for.
+:func:`fetch_anonymous_token` first tries the token endpoint built
+from the URL's host (``ghcr.io`` -> ``https://ghcr.io/token``). When
+that fails it reads the realm from the ``WWW-Authenticate`` challenge
+that ``GET /v2/`` returns and fetches the token there.
 
 Layer picker
 ------------
@@ -92,9 +89,10 @@ _RETRY_BACKOFF = 0.5  # seconds; exponential: 0.5, 1.0 between attempts
 # OCI tokens are <2 KiB and manifests are <100 KiB; anything beyond
 # this is either a misconfigured registry or a deliberately hostile
 # response. Capping the read keeps a runaway registry from exhausting
-# the host process's RAM on a tag resolve. Blob bytes do NOT go
-# through this helper (they stream via the cache-host's resume loop
-# with its own bounds).
+# the host process's RAM on a tag resolve. Blob bytes do not go
+# through this helper: curl fetches image blobs, and
+# ``tui_catalog.fetch_bytes`` reads a catalog blob under its own
+# ``REMOTE_CATALOG_MAX_BYTES`` cap.
 _MAX_METADATA_BYTES = 10 * 1024 * 1024  # 10 MiB
 
 # Accept type covers OCI v1 + Docker v2 manifest media types so the
