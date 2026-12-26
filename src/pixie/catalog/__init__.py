@@ -13,7 +13,7 @@ sibling bundle by URL; the two are peer catalog entries rather than
 one nested under the other, so a nbdboot-only workflow can fetch a
 bundle standalone and never touch a disk image.
 
-There is ONE verb: :func:`pixie.catalog.fetch.fetch`. Downloads +
+There is ONE verb: :func:`pixie.catalog._fetcher.fetch`. Downloads +
 sha256s the bytes; if the entry's ``format`` is ``tar.gz``, additionally
 unpacks vmlinuz + initrd + manifest.json into
 ``<state_dir>/artifacts/<content-sha256>/``. Presence on disk IS

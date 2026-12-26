@@ -2,7 +2,7 @@
 
 Every mutation carries an event with a well-defined identifier from
 this module. Callers import the constant and pass it to
-:meth:`EventsLog.emit`; the emit call rejects any string not in
+:meth:`pixie.events._log.EventsLog.emit`; the emit call rejects any string not in
 :data:`KNOWN_EVENT_KINDS`. A new mutation site adds a constant here
 first (with a docstring explaining what state changed and what
 ``subject_kind`` / ``subject_id`` / ``details`` carry), then wires it

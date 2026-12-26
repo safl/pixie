@@ -54,13 +54,11 @@ BOOT_MODES: frozenset[str] = (
 # ``pixie-inventory``: non-destructive (boots the live env, collects
 # lshw + disks, POSTs them back, reboots to firmware) and immediately
 # useful -- it populates the machine's inventory and unblocks the flash
-# modes, which require it. Inventory is one-shot: on the first inventory
-# POST the binding auto-flips to ``ipxe-exit`` (see pxe/_routes.py) so a
-# PXE-first machine doesn't re-inventory + boot-loop. Overridable per
+# modes, which require it. Inventory is one-shot: once a machine has
+# inventory, ``PlanRenderer.render`` serves an exit plan while
+# ``boot_mode`` stays ``pixie-inventory``, so a PXE-first machine does
+# not boot-loop. Overridable per
 # deploy via ``PIXIE_DEFAULT_BOOT_MODE`` (resolved in web/main.py).
-# ``ipxe-exit`` degrades safely when no live env is staged: the renderer
-# falls back to an exit plan, so a bare deploy behaves like the old
-# default until the operator fetches the live env.
 DEFAULT_BOOT_MODE = "pixie-inventory"
 
 # The non-committal auto states: a machine sitting in one of these with
@@ -215,7 +213,7 @@ IMAGE_BOOT_MODES: frozenset[str] = _FLASH_MODES | frozenset(
     {"nbdboot-ephemeral", "nbdboot-overlay"}
 )
 
-# Bty's shape: alphanumeric-leading, alphanumeric + space + . _ - inside,
+# Alphanumeric-leading, alphanumeric + space + . _ - inside,
 # 64 chars max per label, 16 labels max per machine. Matches the CSS-safe
 # subset so a label can render as a ``.badge`` without escaping surprises.
 _LABEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._\-]{0,63}$")
@@ -299,15 +297,15 @@ def _migrate_schema(conn: sqlite3.Connection) -> None:
     # Flash bookkeeping: when a pixie-flash-* pass completes it records
     # WHEN it flashed + WHICH image sha, so the operator can inspect the
     # last flash and the renderer can gate the pixie-flash-once one-shot
-    # without mutating boot_mode (see PxeRenderer.render).
+    # without mutating boot_mode (see PlanRenderer.render).
     if "flashed_at" not in cols:
         conn.execute("ALTER TABLE machines ADD COLUMN flashed_at TEXT NOT NULL DEFAULT ''")
     if "flashed_image_sha256" not in cols:
         conn.execute(
             "ALTER TABLE machines ADD COLUMN flashed_image_sha256 TEXT NOT NULL DEFAULT ''"
         )
-    # Overlay re-model: a machine now binds a globally-unique overlay
-    # ``alias`` instead of a per-(mac,image) ``profile``. Seed the new
+    # A machine binds a globally-unique overlay ``alias``; an older
+    # state.db has a per-(mac,image) ``profile`` instead. Seed the new
     # column from the old one with the SAME deterministic mapping the
     # overlays-table migration uses (``<profile>-<mac_slug>``) so a
     # machine keeps pointing at the same qcow2.
@@ -317,31 +315,13 @@ def _migrate_schema(conn: sqlite3.Connection) -> None:
             "UPDATE machines SET overlay_alias = overlay_profile || '-' || "
             "REPLACE(mac, ':', '-') WHERE overlay_profile != '' AND overlay_alias = ''"
         )
-    # Retired 2026-07 pre-1.0: sanboot_drive was carried on the bind
-    # form as an iPXE ``sanboot`` BIOS drive slug, but pixie never
-    # actually rendered it into any iPXE template -- the ipxe-exit
-    # plan just does ``exit`` and hands off to firmware boot order.
-    # Dropped from the schema (no back-compat shim); the column is
-    # gone from fresh state.dbs and stays as an unused column on
-    # existing ones. SQLite is forgiving of unread columns.
-    # Renamed 2026-07: ``boot_mode='ramboot'`` -> ``'nbdboot'``. The
-    # earlier name evoked "loads root into RAM" which is not what
-    # this mode does -- it's a netboot that mounts the root over
-    # NBD. Operator-facing rename only: kernel cmdline still says
-    # ``boot=ramboot`` and pixie-media's ``/scripts/ramboot`` still
-    # ships under that name so currently-published nosi netboot
-    # bundles keep working. Longer-term the mode-specific pivot
-    # script should not be baked into nosi's artifact at all --
-    # decoupling is a follow-up (see nbdboot.j2 template comment).
-    # Migrate silently -- an existing state.db from before the
-    # rename still resolves.
+    # An unused ``sanboot_drive`` column may remain on an existing
+    # state.db; nothing reads it.
+    # Old ``ramboot`` and ``nbdboot`` modes map onto the current two:
+    # a row with a named overlay becomes ``nbdboot-overlay``, the rest
+    # ``nbdboot-ephemeral``. The overlay UPDATE runs first because the
+    # ephemeral one takes every ``nbdboot`` row left.
     conn.execute("UPDATE machines SET boot_mode = 'nbdboot' WHERE boot_mode = 'ramboot'")
-    # Split 2026-07: the single ``nbdboot`` mode overloaded ephemeral vs
-    # persistent on one form, inferred from ``overlay_alias``. It is now
-    # two explicit modes. A row that carried a named overlay becomes
-    # ``nbdboot-overlay``; a blank-alias row becomes ``nbdboot-ephemeral``.
-    # One-time forward migration (no back-compat: ``nbdboot`` is no longer
-    # a valid mode). Order matters -- resolve the overlay rows first.
     conn.execute(
         "UPDATE machines SET boot_mode = 'nbdboot-overlay' "
         "WHERE boot_mode = 'nbdboot' AND overlay_alias != ''"
@@ -395,8 +375,8 @@ class Machine:
     with it."""
     overlay_profile: str = ""
     """Legacy per-(mac,image) overlay profile name. Superseded by
-    ``overlay_alias``; kept only so a pre-re-model state.db still reads.
-    Not consulted by the renderer or UI anymore."""
+    ``overlay_alias``; read only to seed ``overlay_alias`` on an older
+    state.db. The renderer and UI do not consult it."""
     overlay_alias: str = ""
     """The globally-unique overlay ``alias`` this machine attaches for
     ``boot_mode == 'nbdboot-overlay'``. It names a persistent writable
@@ -559,9 +539,9 @@ class MachinesStore:
         rejected so a stray paste can't smuggle a second cmdline into
         the iPXE render.
         ``overlay_alias`` names a globally-unique persistent overlay for
-        ``nbdboot`` (blank = ephemeral tmpfs). The alias carries its own
-        base image; single-writer exclusivity + the alias<->image link
-        are enforced by the bind route (which also sets
+        ``nbdboot-overlay`` (blank for ``nbdboot-ephemeral``). The alias
+        carries its own base image; single-writer exclusivity + the
+        alias<->image link are enforced by the bind route (which also sets
         ``image_content_sha256`` to the overlay's image). Must match a
         filesystem-safe subset so the on-disk qcow2 name stays legible.
         """
@@ -594,7 +574,7 @@ class MachinesStore:
             # or refuse (silent no-op). Reject early so the operator sees
             # a 422 pointing at the missing prerequisite, and require the
             # value be one of the serials on the machine's stored
-            # inventory so a hand-typed sha doesn't sneak past. New /
+            # inventory so a hand-typed serial doesn't sneak past. New /
             # never-inventoried MACs are told to run pixie-inventory
             # first.
             if boot_mode in _FLASH_MODES:
@@ -774,7 +754,7 @@ class MachinesStore:
         """Drop the stored inventory for ``mac`` so the next PXE boot
         re-runs the pixie-inventory pass: the renderer serves the
         inventory live env again once ``inventory`` is empty (see
-        ``PxeRenderer.render``). No-op on a missing row.
+        ``PlanRenderer.render``). No-op on a missing row.
         Returns False when no machine has ``mac``."""
         canon = normalise_mac(mac)
         with WRITE_LOCK, connect(self.db_path) as conn:
@@ -870,9 +850,8 @@ def _labels_to_json(labels: list[str]) -> str:
 
 def _labels_from_json(raw: str) -> list[str]:
     """Parse a stored labels JSON string. Malformed values fall back to
-    an empty list -- the migration path may leave a legacy row with
-    unexpected shape and pre-1.0 pixie tolerates it rather than 500'ing
-    the machines page."""
+    an empty list, so a row with an unexpected shape cannot make the
+    machines page return 500."""
 
     if not raw:
         return []
@@ -891,8 +870,6 @@ def _row(r: sqlite3.Row) -> Machine:
     inv_at = ""
     labels: list[str] = []
     target_serial = ""
-    # New columns post-migration; older schema pre-v0.9 may not
-    # have them yet. sqlite3.Row raises IndexError on missing keys.
     with contextlib.suppress(IndexError, KeyError):
         raw = r["inventory_json"] or ""
         if raw:

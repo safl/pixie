@@ -6,10 +6,9 @@ Pixie's one fetch verb. Presence on disk IS readiness; there is no
 warming stage, no ready/pending vocabulary, no misses. If a fetch
 half-completes, its ``.inflight`` tmpfile survives the crash but the
 catalog entry stays unfetched; a subsequent Fetch starts from zero.
-(Resume-on-truncation, ORAS retry loop, etc are v0.3+ concerns.)
 
-Runs synchronously inside the caller's thread. The routes layer wraps
-each Fetch call in an :class:`asyncio.Task` so the HTTP handler
+Runs synchronously inside the caller's thread. The routes layer
+submits each Fetch call to a thread pool so the HTTP handler
 returns 202 immediately while the download proceeds; see
 ``pixie.catalog._routes``.
 """
@@ -19,7 +18,6 @@ from __future__ import annotations
 import contextlib
 import gzip
 import hashlib
-import io
 import json
 import logging
 import lzma
@@ -57,7 +55,7 @@ ProgressReporter = Callable[[dict[str, Any]], None] | None
 
 class FetchError(Exception):
     """Fetch pipeline failure. String is operator-shaped: it's what
-    ``/catalog`` renders as the ``last_error`` on the entry row."""
+    ``/catalog`` renders as the ``error`` of the entry's fetch state."""
 
 
 @dataclass
@@ -106,9 +104,8 @@ def _stream_to_tmpfile(
     via curl. Returns (path, sha256, size).
 
     Curl is the transport instead of urllib because ghcr / cloudflare
-    middleboxes routinely close the socket after a per-transfer cap
-    (three fetches this session all cut at ~1 GiB out of ~3 GiB
-    payloads). ``--continue-at -`` + ``--retry-all-errors`` +
+    middleboxes close the socket after a per-transfer cap (observed
+    at ~1 GiB of ~3 GiB payloads). ``--continue-at -`` + ``--retry-all-errors`` +
     ``--retry-max-time`` picks up where the previous byte landed
     without pixie hand-rolling the Range dance, and ``--speed-limit
     + --speed-time`` detects a stalled TCP that a bare socket
@@ -215,9 +212,8 @@ def _stream_to_tmpfile(
         tmp_path.unlink(missing_ok=True)
         # Curl exit 18 = CURLE_PARTIAL_FILE: server closed the
         # connection before delivering all the bytes its
-        # Content-Length promised. Rebrand as "truncated" so the
-        # operator sees the same actionable wording the pre-curl
-        # fetcher used, not just a bare exit code.
+        # Content-Length promised. Report it as "truncated" so the
+        # operator sees an actionable message, not a bare exit code.
         if proc.returncode == 18:
             prefix = "download truncated for "
         else:
@@ -418,11 +414,11 @@ def fetch(
         if tmp_path.exists() and tmp_path.suffix in (".inflight", ".raw"):
             tmp_path.unlink(missing_ok=True)
 
-    # Extract partition 1 (Linux root) to a sibling ``rootfs.raw``
+    # Extract the Linux root partition to a sibling ``rootfs.raw``
     # for whole-disk img formats. Both the ephemeral nbdboot path
     # (nbdkit --filter=cow file file=rootfs.raw) and the persist path
     # (qemu-img create -b rootfs.raw) point at this file, so the
-    # target-side initrd sees /dev/nbd0 as ext4 at offset 0 in both
+    # target-side initrd sees /dev/nbd0 as the root at offset 0 in both
     # modes and never has to think about partition tables. Whole-disk
     # blob stays alongside for the flash modes. Silent no-op on
     # tar.gz (netboot bundles) and on unpartitioned raw filesystem
@@ -462,7 +458,7 @@ def _extract_rootfs_if_partitioned(
 
     Silent on PartitionNotFound: the fetch still succeeds and the
     ephemeral / persist serve paths fall back to using the blob
-    directly (the pre-extract-at-fetch behaviour). Loud on other IO
+    directly. Loud on other IO
     errors so the operator sees a truncated-extract in the log
     rather than a silent regression at boot time."""
     rootfs = blob_path.parent / "rootfs.raw"
@@ -694,7 +690,3 @@ def stream_bytes_to_blob(
         format=entry.format,
         artifact_files=artifacts,
     )
-
-
-# tests; keep imports for future consumers so the module stays stable.
-_ = io.BytesIO

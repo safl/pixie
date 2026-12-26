@@ -148,7 +148,7 @@ class Export:
 class ExportsStore:
     """Repository over the ``exports`` table on the shared state.db.
 
-    Shares the state.db with :class:`pixie.catalog.CatalogStore`;
+    Shares the state.db with :class:`pixie.catalog._store.CatalogStore`;
     pixie's design is one state.db per deploy. Callers pass the DB
     path in explicitly so tests can point at a fresh tmpdir.
     """
@@ -305,7 +305,7 @@ class Overlay:
 class OverlaysStore:
     """Repository over the alias-keyed ``overlays`` table.
 
-    Same DB path as :class:`ExportsStore` + :class:`CatalogStore`. The
+    Same DB path as :class:`ExportsStore` + :class:`pixie.catalog._store.CatalogStore`. The
     table is created + migrated by :meth:`ExportsStore._ensure_schema`
     (constructed first at startup), so this is a thin data-access
     sibling."""

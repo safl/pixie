@@ -39,9 +39,8 @@ class BindBody(BaseModel):
 
     Extended fields (``labels`` / ``target_disk_serial``) let the
     operator tag the machine + tune the flash chain without a second
-    round-trip. Fields default to no-op values so a pre-extension
-    client can PUT with only ``boot_mode`` and get the same behaviour
-    it did before.
+    round-trip. Fields default to no-op values so a client can PUT
+    with only ``boot_mode``.
     """
 
     boot_mode: str = Field(..., description=f"one of {sorted(BOOT_MODES)}")
@@ -140,9 +139,8 @@ def upsert_machine(
         # ``labels`` in the JSON body is already a list; run it through
         # ``parse_labels`` (via a comma-join) so the same validator
         # rejects bogus tokens on both the JSON + form paths. Labels
-        # ride the bind body for JSON-API convenience but the bind
-        # form no longer offers them -- labels are edited on their
-        # own row on the machine detail page.
+        # ride the bind body for JSON-API convenience; the UI edits
+        # labels on their own row on the machine detail page.
         labels = parse_labels(", ".join(str(x) for x in (body.labels or [])))
         # ``labels`` on ``BindBody`` defaults to an empty list. Passing
         # that empty list to ``upsert_binding`` would clobber any

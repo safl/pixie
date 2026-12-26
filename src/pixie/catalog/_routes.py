@@ -51,8 +51,7 @@ def claim_fetch_slot(states: dict[str, dict[str, Any]], name: str) -> bool:
     """Atomically claim the in-flight fetch slot for ``name``. Marks the
     entry ``fetching`` and returns True if it was free; returns False if a
     fetch is already in flight. Shared by the JSON API + the operator UI
-    so neither can spawn a duplicate download -- the UI used to
-    check-then-set without the lock and could race two clicks."""
+    so neither can spawn a duplicate download from two clicks."""
     with _FETCH_LOCK:
         if states.get(name, {}).get("state") == "fetching":
             return False
@@ -87,10 +86,6 @@ def fetch_update_conflicts(state: Any, content_sha256: str) -> tuple[list[str], 
     return (macs, running)
 
 
-# Named field-safety regex for the content sha URL segment. iPXE fires
-# at ``/artifacts/<sha>/vmlinuz``; a bad sha is a client bug + we 404
-# rather than let a caller poke around the artifacts tree.
-
 # Filenames the netboot bundle carries + we serve. iPXE templates
 # reference these; keep the allowlist tight so ``/artifacts/<sha>/../..``
 # style traversal never even reaches the store.
@@ -124,7 +119,7 @@ def _get_store(request: Request) -> CatalogStore:
 
 
 def _get_fetch_pool(request: Request) -> ThreadPoolExecutor:
-    """The fetch pipeline is stdlib blocking IO (``urllib`` + tarfile).
+    """The fetch pipeline is blocking IO (a curl subprocess + tarfile).
     Route handlers submit ``fetch(...)`` to a shared thread pool so
     concurrent downloads don't block the event loop."""
     pool: ThreadPoolExecutor | None = getattr(request.app.state, "fetch_pool", None)
@@ -138,9 +133,12 @@ def _get_fetch_pool(request: Request) -> ThreadPoolExecutor:
 
 def _fetch_states(request: Request) -> dict[str, dict[str, Any]]:
     """Per-name fetch tracker used by ``GET /catalog`` to advertise
-    in-flight / error state to the operator UI. Values shape:
-    ``{"state": "fetching" | "error", "started_at": iso,
-    "error": str | None}``.
+    in-flight / error state to the operator UI. Each value has a
+    ``state`` of ``fetching``, ``done``, ``unchanged`` or ``error``.
+    ``fetching``, ``done`` and ``error`` values carry ``started_at``; a
+    ``fetching`` value adds ``error: None`` and the progress keys, an
+    ``error`` value adds the ``error`` string, and an ``unchanged`` value
+    has ``at_iso`` and ``content_sha256`` instead.
     """
     states: dict[str, dict[str, Any]] | None = getattr(request.app.state, "fetch_states", None)
     if states is None:
@@ -225,27 +223,21 @@ def _toml_str(value: str) -> str:
 
 @router.api_route("/catalog.toml", methods=["GET", "HEAD"], response_class=Response)
 def catalog_toml(request: Request) -> Response:
-    """TOML projection of the current catalog for the ported pixie
-    CLI's interactive wizard.
+    """TOML projection of the current catalog for the TUI wizard.
 
-    The wizard (``pixie.tui._app._TuiState.__init__``) defaults its
+    The wizard (``pixie.tui._app.PixieTui.__init__``) defaults its
     catalog source to ``<server>/catalog.toml`` in server-driven
     mode, and reads it with the server's own parser
     (:func:`pixie.catalog._schema.parse_catalog_toml`). Without this
     endpoint, a pixie-tui-bound machine's live env falls into
     interactive mode but immediately fails catalog-load with a
     404, leaving the operator on an "empty catalog" screen when
-    the real problem is a wire mismatch. Emits only downloaded
-    entries so a pick is guaranteed to have bytes on disk when
-    the flash pipeline reaches them."""
+    the real problem is a wire mismatch. Emits only fetched entries
+    (those with a ``content_sha256``)."""
     store = _get_store(request)
     lines = ["version = 1", ""]
     for e in store.list_entries():
         if not e.content_sha256:
-            # Skip un-downloaded entries: the wizard can't flash them
-            # anyway (auto-flash and interactive both call
-            # ``flash._probe_image_url_http`` which needs the bytes)
-            # so surfacing them just clutters the picker.
             continue
         lines.append("[[images]]")
         lines.append(f"name = {_toml_str(e.name)}")
@@ -364,8 +356,8 @@ def run_fetch(
 
     try:
         # Call via the module so a test that monkeypatches
-        # ``pixie.catalog._fetcher.fetch`` (the natural target) reaches the
-        # shared worker every path now funnels through.
+        # ``pixie.catalog._fetcher.fetch`` reaches this shared worker,
+        # which the API and the UI both call.
         result = _fetcher.fetch(entry, store, progress=_report)
     except FetchError as exc:
         states[name] = {"state": "error", "started_at": started, "error": str(exc)}
@@ -406,9 +398,11 @@ async def start_fetch(
     the actual download runs in the fetch pool. ``GET /catalog``
     reflects fetching / error state via the ``fetch_state`` field.
 
-    Re-fetching an entry that is already fetched can shift its content
-    sha (a moved ``oras://`` tag, an upstream re-tag), silently rotting
-    every machine bound to the old sha. Same guard as the operator UI:
+    A re-fetch can change the content sha (a moved ``oras://`` tag, an
+    upstream re-tag) and break every machine bound to the old sha.
+    ``fetch()`` returns early while the blob (for a bundle, the
+    unpacked manifest.json) is on disk, so the sha can change only
+    when it is missing. Same guard as the operator UI:
     if the entry is in use, refuse with 409 unless ``?force=true``.
     """
     store = _get_store(request)
@@ -473,7 +467,7 @@ def serve_blob(request: Request, sha: str, name: str) -> FileResponse:
     a catalog entry does not change its blob URL.
 
     Open route: iPXE targets don't carry sessions. HEAD is served
-    too: the ported pixie CLI's ``flash._probe_image_url_http``
+    too: ``flash.probe_image_url``
     HEADs the image URL to read Content-Length before it commits to
     an auto-flash plan, and when that URL is pixie's own /b/... a
     405 there aborts the flash before ``dd`` fires.
@@ -489,13 +483,13 @@ def serve_blob(request: Request, sha: str, name: str) -> FileResponse:
     # Starlette's FileResponse strips the body on HEAD automatically
     # (its ``__call__`` skips file streaming when scope.method ==
     # "HEAD") while keeping Content-Length + Content-Type headers,
-    # which is exactly what the CLI's probe wants.
+    # which is what ``flash.probe_image_url`` reads.
     return FileResponse(str(blob), filename=display)
 
 
 @router.api_route("/artifacts/{sha}/{filename}", methods=["GET", "HEAD"])
 def serve_artifact(request: Request, sha: str, filename: str) -> FileResponse:
-    """Content-addressed netboot artifact serve. iPXE.s ipxe_nbdboot
+    """Content-addressed netboot artifact serve. The iPXE ``nbdboot.j2``
     plan points at ``/artifacts/<content_sha256>/{vmlinuz,initrd}``.
 
     Open route + narrow allowlist for the ``filename`` segment; any

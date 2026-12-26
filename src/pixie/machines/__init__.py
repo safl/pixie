@@ -3,7 +3,8 @@
 A **machine** in pixie is a MAC-keyed record of what pixie should
 answer when a target PXEs. Discovery is implicit: the first time a
 MAC hits ``GET /pxe/<mac>`` the row is created with the default boot
-mode (``ipxe-exit`` -- chain out of iPXE, boot the local disk). An
+mode (``pixie-inventory`` unless ``PIXIE_DEFAULT_BOOT_MODE`` says
+otherwise; see :data:`pixie.machines._store.DEFAULT_BOOT_MODE`). An
 operator later binds a machine to a catalog entry via the JSON API or
 the operator UI, flipping ``boot_mode`` to ``nbdboot-ephemeral`` or
 ``nbdboot-overlay``.

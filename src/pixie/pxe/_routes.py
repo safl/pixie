@@ -156,7 +156,7 @@ async def pxe_inventory(request: Request, mac: str) -> PlainTextResponse:
     # as the operator set it -- ``pixie-inventory`` STAYS
     # ``pixie-inventory``, no silent flip to ``ipxe-exit``. The renderer
     # serves an exit plan for a pixie-inventory machine that already has
-    # inventory (see PxeRenderer.render), so a PXE-first target does not
+    # inventory (see PlanRenderer.render), so a PXE-first target does not
     # re-inventory + boot-loop while the mode still reads as the
     # operator's intent, not a system side effect. Re-inventory is an
     # explicit operator action (clear the inventory) rather than a rebind.
