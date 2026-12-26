@@ -227,6 +227,123 @@ def test_catalog_toml_projection_for_pixie_tui_wizard(client: TestClient, state_
     assert h.content == b""
 
 
+@pytest.mark.parametrize("fmt", ["img", "img.gz", "img.zst", "img.xz"])
+def test_catalog_toml_src_serves_the_declared_sha(
+    client: TestClient, state_dir: Path, fmt: str
+) -> None:
+    """The wizard flashes each entry's ``src`` and verifies the stream
+    against its ``sha256``, decompressing per its ``format``. Pixie stores
+    a compressed source decompressed, under the sha of the raw bytes, so
+    ``src`` must name bytes that hash to ``sha256`` in ``format``: pixie's
+    own blob, not the upstream compressed file."""
+    import hashlib
+    import urllib.parse
+
+    from pixie.catalog._fetcher import stream_bytes_to_blob
+    from pixie.catalog._schema import CatalogEntry, parse_catalog_toml
+    from pixie.catalog._store import CatalogStore
+
+    store = CatalogStore(state_dir)
+    entry = CatalogEntry(
+        name="nosi debian (x86_64)", src=f"https://example.com/disk.{fmt}", format=fmt
+    )
+    store.upsert(entry)
+    stream_bytes_to_blob(b"RAW DISK BYTES", entry, store)
+
+    (served,) = parse_catalog_toml(client.get("/catalog.toml").content)
+    assert served.format == "img"
+    body = client.get(urllib.parse.urlsplit(served.src).path)
+    assert body.status_code == 200
+    assert hashlib.sha256(body.content).hexdigest() == served.content_sha256
+
+
+@pytest.mark.parametrize(
+    ("host", "prefix"),
+    [
+        ("pixie", "http://pixie/b/"),
+        ("pixie:8080", "http://pixie:8080/b/"),
+        ("[fd00::1]:8080", "http://[fd00::1]:8080/b/"),
+    ],
+)
+def test_catalog_toml_src_uses_the_request_url(
+    client: TestClient,
+    state_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    host: str,
+    prefix: str,
+) -> None:
+    """``src`` is built on the URL the client used for catalog.toml, which
+    it has just reached: no port is added, an IPv6 host keeps its
+    brackets, and ``PIXIE_PUBLIC_HOST`` (127.0.0.1 in a compose deploy by
+    default) does not replace it."""
+    from pixie.catalog._fetcher import stream_bytes_to_blob
+    from pixie.catalog._schema import CatalogEntry, parse_catalog_toml
+    from pixie.catalog._store import CatalogStore
+
+    monkeypatch.setenv("PIXIE_PUBLIC_HOST", "127.0.0.1")
+    store = CatalogStore(state_dir)
+    entry = CatalogEntry(name="d", src="https://example.com/d.img.gz", format="img.gz")
+    store.upsert(entry)
+    stream_bytes_to_blob(b"RAW", entry, store)
+
+    body = client.get("/catalog.toml", headers={"host": host}).content
+    (served,) = parse_catalog_toml(body)
+    assert served.src == f"{prefix}{served.content_sha256}/d"
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "prefix"),
+    [
+        ({"base_url": "https://pixie"}, "https://pixie/b/"),
+        ({"root_path": "/pixie"}, "http://testserver/pixie/b/"),
+    ],
+)
+def test_catalog_toml_src_keeps_scheme_and_root_path(
+    client: TestClient, state_dir: Path, kwargs: dict[str, str], prefix: str
+) -> None:
+    """A catalog loaded over https, or under a proxy's path prefix, lists
+    blob URLs with the same scheme and prefix."""
+    from pixie.catalog._fetcher import stream_bytes_to_blob
+    from pixie.catalog._schema import CatalogEntry, parse_catalog_toml
+    from pixie.catalog._store import CatalogStore
+
+    store = CatalogStore(state_dir)
+    entry = CatalogEntry(name="d", src="https://example.com/d.img.gz", format="img.gz")
+    store.upsert(entry)
+    stream_bytes_to_blob(b"RAW", entry, store)
+
+    other = TestClient(client.app, **kwargs)
+    (served,) = parse_catalog_toml(other.get("/catalog.toml").content)
+    assert served.src == f"{prefix}{served.content_sha256}/d"
+
+
+def test_catalog_toml_keeps_a_bundle_upstream_and_drops_a_missing_blob(
+    client: TestClient, state_dir: Path
+) -> None:
+    """A netboot bundle has no ``/b/`` blob, so it keeps its upstream
+    ``src``. A disk image whose blob is gone would get a ``src`` that
+    returns 404, so it is left out."""
+    import shutil
+
+    from pixie.catalog._fetcher import stream_bytes_to_blob
+    from pixie.catalog._schema import CatalogEntry, parse_catalog_toml
+    from pixie.catalog._store import CatalogStore
+
+    store = CatalogStore(state_dir)
+    bundle = CatalogEntry(name="nb", src="https://example.com/nb.tar.gz", format="tar.gz")
+    store.upsert(bundle)
+    stream_bytes_to_blob(_tiny_bundle_bytes(), bundle, store)
+    gone = CatalogEntry(name="gone", src="https://example.com/gone.img", format="img")
+    store.upsert(gone)
+    result = stream_bytes_to_blob(b"GONE", gone, store)
+    shutil.rmtree(store.blob_path(result.content_sha256).parent)
+
+    served = parse_catalog_toml(client.get("/catalog.toml").content)
+    assert [(e.name, e.src, e.format) for e in served] == [
+        ("nb", "https://example.com/nb.tar.gz", "tar.gz")
+    ]
+
+
 def test_netboot_bundle_serves_artifacts(client: TestClient, state_dir: Path) -> None:
     """A fetched tar.gz bundle unpacks + serves vmlinuz + initrd +
     manifest.json at content-addressed URLs."""
@@ -295,6 +412,7 @@ def test_catalog_toml_escapes_every_string_field(client: TestClient, state_dir: 
     import tomllib
 
     from pixie import tui_catalog
+    from pixie._util import blob_url
     from pixie.catalog._fetcher import stream_bytes_to_blob
     from pixie.catalog._schema import CatalogEntry
     from pixie.catalog._store import CatalogStore
@@ -319,7 +437,8 @@ def test_catalog_toml_escapes_every_string_field(client: TestClient, state_dir: 
     assert doc["version"] == 1
     image, odd = sorted(doc["images"], key=lambda i: i["name"] == "odd")
     assert image["name"] == entry.name
-    assert image["src"] == entry.src
+    # ``src`` is pixie's blob URL, which quotes the name.
+    assert image["src"] == blob_url("http://testserver", image["sha256"], entry.name)
     assert image["arch"] == entry.arch
     assert image["description"] == entry.description
     assert image["netboot_src"] == entry.netboot_src

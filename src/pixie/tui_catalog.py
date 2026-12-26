@@ -65,6 +65,10 @@ class CatalogEntry:
     have no stable sha at catalog-publish time. Pre-pinning would
     freeze the catalog to whatever upstream looked like that
     afternoon, defeating the rolling-publish design.
+
+    ``format`` overrides the extension of ``src`` when the flash
+    supports it: pixie's own ``catalog.toml`` serves a ``*.img.gz``
+    entry decompressed, as ``img``.
     """
 
     name: str

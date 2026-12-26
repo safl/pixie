@@ -438,10 +438,18 @@ def fetch(
 
 
 # Formats whose bytes fetch decompresses into the blob, so the blob
-# route serves them as raw ``img``. The PXE flash plan reads this set
-# to advertise ``format = "img"`` for them.
+# route serves them as raw ``img``.
 DECOMPRESSED_ON_FETCH = frozenset({"img.gz", "img.zst", "img.xz"})
 _WHOLE_DISK_IMG_FORMATS = DECOMPRESSED_ON_FETCH | {"img"}
+
+
+def served_format(fmt: str) -> str:
+    """Format of the bytes the ``/b/`` route serves for an entry of ``fmt``.
+
+    The PXE flash plan and ``GET /catalog.toml`` advertise this format
+    with a blob URL, so the flash does not decompress raw bytes.
+    """
+    return "img" if fmt in DECOMPRESSED_ON_FETCH else fmt
 
 
 def _extract_rootfs_if_partitioned(
