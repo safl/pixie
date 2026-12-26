@@ -146,6 +146,11 @@ operator-facing summary.
   again on its next PXE boot. An auto-flash also posted "done" twice,
   which recorded every flash twice on the machine's timeline; it now
   posts once unless the first post fails.
+- **An unattended auto-flash that fails reports the failure.** When the
+  write failed or was cancelled, the live env waited for Enter before it
+  posted "failed" to pixie, so a machine with nobody at its console
+  stayed at "awaiting flash". The live env now posts "failed" first and
+  then waits for Enter.
 
 - **Deleting a catalog entry's blob no longer breaks overlays or the
   live env.** The catalog's "Delete blob" action checked only bound
