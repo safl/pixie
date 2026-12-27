@@ -227,7 +227,21 @@ def _container_owner(tool: str) -> str | None:
 
 
 def _image_present(tool: str, image: str) -> bool:
-    return bool(_query(tool, ["images", "-q", image]))
+    """Whether ``rmi`` would find ``image``. ``images -q`` given a
+    reference without a tag lists every tag of the repository, while
+    ``rmi`` resolves the reference to ``:latest``. ``image inspect``
+    resolves a reference as ``rmi`` does, but exits non-zero both for a
+    missing image and for a tool that cannot run, so ``images -q`` runs
+    first and raises in the second case."""
+    if not _query(tool, ["images", "-q", image]):
+        return False
+    inspect = subprocess.run(
+        [tool, "image", "inspect", "--format", "{{.Id}}", image],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    return inspect.returncode == 0
 
 
 def _remove_image(tool: str | None, image: str) -> int:
