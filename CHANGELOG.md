@@ -53,6 +53,22 @@ operator-facing summary.
 
 ### Fixed
 
+- **Import stores rows that carry a TOML date or time in a key pixie
+  does not read.** A value such as `built = 2026-01-02T03:04:05Z` made
+  Import fail with an internal server error, after storing the rows
+  above it and without an event. Such a value is now kept in the row's
+  `extra` as its ISO 8601 string, and `nan` and `inf` as the strings
+  `"nan"` and `"inf"` rather than as `null`. A key nested deeper than 32
+  arrays or tables, or holding an integer outside the 64-bit range, is
+  dropped and listed among the Import's problems; a key nested about 250
+  deep made `GET /catalog` fail until the row was deleted, and a
+  4000-digit hex literal failed the Import as a date did. A catalog
+  nested too deeply to parse fails the Import with a message and a
+  `catalog.import.failed` event. A `name`, `src`, `description` or other
+  text field given as an array or a table is read as missing rather than
+  as the Python text of the value, and an `added_at` given as a TOML
+  datetime is stored as `2026-01-02T03:04:05+00:00` rather than with a
+  space before the time.
 - **The live-env wizard flashes compressed images from pixie's catalog.**
   Picking an `img.gz`, `img.zst` or `img.xz` entry with an `http(s)://`
   source from `<server>/catalog.toml` always failed with an integrity
