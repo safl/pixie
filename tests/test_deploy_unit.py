@@ -462,6 +462,7 @@ class _FakeCli:
         image_present: bool = True,
         images_rc: int = 0,
         rmi_rc: int = 0,
+        inspect_rc: int = 0,
     ) -> None:
         import subprocess
 
@@ -469,7 +470,13 @@ class _FakeCli:
 
         self.calls: list[list[str]] = []
         self.owner = list(owner or [None])
-        self.rcs = {"ps": ps_rc, "down": down_rc, "images": images_rc, "rmi": rmi_rc}
+        self.rcs = {
+            "ps": ps_rc,
+            "down": down_rc,
+            "images": images_rc,
+            "inspect": inspect_rc,
+            "rmi": rmi_rc,
+        }
         self.image_present = image_present
 
         def fake_run(cmd: list[str], *_a: object, **_k: object) -> subprocess.CompletedProcess[str]:
@@ -612,7 +619,7 @@ def test_purge_images_uses_the_runners_container_tool(
     args = _build_parser().parse_args(["purge", str(tmp_path), "--images", "--yes"])
     assert _main._cmd_purge(args) == 0
     assert {c[0] for c in cli.calls} == {tool}
-    assert cli.verbs() == ["ps", "ps", "images", "rmi"]
+    assert cli.verbs() == ["ps", "ps", "images", "inspect", "rmi"]
 
 
 def test_purge_images_reports_an_absent_image_as_not_present(
@@ -685,3 +692,22 @@ def test_purge_refuses_a_pixie_container_compose_did_not_create(
     assert data.exists()
     assert cli.verbs() == ["ps"]
     assert "compose did not create" in capsys.readouterr().err
+
+
+def test_purge_images_reports_an_untagged_image_as_not_present_when_latest_is_absent(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """``images -q`` given a reference without a tag lists every tag of the
+    repository, so a repository holding only ``:0.9.2`` read as present and
+    ``rmi`` then failed to find ``:latest``. ``image inspect`` resolves the
+    reference as ``rmi`` does."""
+    from pixie.deploy import _main
+
+    cli = _FakeCli(monkeypatch, inspect_rc=125)
+
+    assert _main._remove_image("podman", "ghcr.io/safl/pixie") == 0
+    assert "image ghcr.io/safl/pixie not present" in capsys.readouterr().err
+    assert cli.calls == [
+        ["podman", "images", "-q", "ghcr.io/safl/pixie"],
+        ["podman", "image", "inspect", "--format", "{{.Id}}", "ghcr.io/safl/pixie"],
+    ]

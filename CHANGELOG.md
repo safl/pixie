@@ -53,6 +53,11 @@ operator-facing summary.
 
 ### Fixed
 
+- **`pixie-lab purge --images` handles an image given without a tag.**
+  For a deploy made with `--image ghcr.io/safl/pixie`, purge read the
+  image as present when any tag of that repository was, then failed to
+  remove `:latest` and exited 1. Purge now reports that image as not
+  present unless `:latest` is.
 - **A flash stops every started stage when a later stage cannot
   start.** Flashing a local `img.gz`, `img.xz`, `img.zst` or `img.bz2`
   hung when `dd` could not start, because the decompressor blocked
