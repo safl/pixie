@@ -76,6 +76,58 @@ def test_ui_machines_bind_form_bad_mac_redirects_with_an_error(client: TestClien
     assert client.app.state.machines_store.list() == []  # type: ignore[attr-defined]
 
 
+def test_ui_machines_bind_form_rejection_for_a_deleted_machine_shows_the_error(
+    client: TestClient,
+) -> None:
+    """The detail page redirects a MAC with no row to the list, which
+    would drop ``?bind_error=``, so a rejected Save from the page of a
+    machine deleted since it was loaded flashes the error on the list."""
+    c = _authed(client)
+    mac = "aa:bb:cc:dd:ee:99"
+    c.post("/ui/machines/bind", data={"mac": mac, "boot_mode": "ipxe-exit"})
+    c.post("/ui/machines/delete", data={"mac": mac})
+    r = c.post(
+        "/ui/machines/bind",
+        data={"mac": mac, "boot_mode": "nbdboot-overlay", "overlay_alias": "gone"},
+        follow_redirects=False,
+    )
+    assert r.status_code == 303
+    assert r.headers["location"] == "/ui/machines"
+    assert "Bind rejected: overlay &#39;gone&#39; does not exist" in c.get("/ui/machines").text
+    assert client.app.state.machines_store.list() == []  # type: ignore[attr-defined]
+
+
+def test_ui_machines_bind_form_rejection_of_a_long_boot_mode_fits_a_cookie(
+    client: TestClient,
+) -> None:
+    """Browsers drop a cookie over 4096 bytes, and the session cookie
+    carries the flash."""
+    c = _authed(client)
+    r = c.post(
+        "/ui/machines/bind",
+        data={"mac": "aa:bb:cc:dd:ee:97", "boot_mode": "x" * 6000},
+        follow_redirects=False,
+    )
+    assert r.headers["location"] == "/ui/machines"
+    assert len(r.headers["set-cookie"]) < 4096
+    assert f"Bind rejected: unknown boot_mode &#39;{'x' * 64}&#39;" in c.get("/ui/machines").text
+
+
+def test_ui_machines_bind_form_rejection_for_a_known_mac_shows_the_error_on_its_page(
+    client: TestClient,
+) -> None:
+    c = _authed(client)
+    c.post("/ui/machines/bind", data={"mac": "aa:bb:cc:dd:ee:98", "boot_mode": "ipxe-exit"})
+    r = c.post(
+        "/ui/machines/bind",
+        data={"mac": "aa:bb:cc:dd:ee:98", "boot_mode": "no-such-mode"},
+    )
+    assert r.url.path == "/ui/machines/aa:bb:cc:dd:ee:98"
+    assert "Save didn't apply." in r.text
+    assert "unknown boot_mode &#39;no-such-mode&#39;" in r.text
+    assert c.get("/machines/aa:bb:cc:dd:ee:98").json()["boot_mode"] == "ipxe-exit"
+
+
 def test_list_action_redirect_preserves_the_filter(client: TestClient) -> None:
     """An action form on a filtered list round-trips the page's query
     string via return_qs so the operator's filter / sort / page survives

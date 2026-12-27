@@ -1429,7 +1429,8 @@ def create_app() -> FastAPI:
         rejection (e.g. an overlay alias held single-writer by another
         machine, raised as ValueError) redirects back to the machine
         detail with ``?bind_error=`` so the operator sees WHY the Save
-        did not apply instead of a silent no-op. Labels on the row
+        did not apply instead of a silent no-op, or, for a MAC with no
+        row yet, to the machines list with the error flashed. Labels on the row
         survive the bind untouched via ``upsert_binding`` pulling them
         off the current row.
 
@@ -1482,6 +1483,11 @@ def create_app() -> FastAPI:
             set_flash(request, f"Bind rejected: {exc}", "danger")
             return RedirectResponse(url="/ui/machines", status_code=status.HTTP_303_SEE_OTHER)
         except ValueError as exc:
+            # ui_machine_detail redirects a MAC with no row to the list,
+            # which would drop ?bind_error=.
+            if request.app.state.machines_store.resolve(mac) is None:
+                set_flash(request, f"Bind rejected: {exc}", "danger")
+                return RedirectResponse(url="/ui/machines", status_code=status.HTTP_303_SEE_OTHER)
             return RedirectResponse(
                 url=f"/ui/machines/{quote(mac, safe='')}?bind_error={quote(str(exc), safe='')}",
                 status_code=status.HTTP_303_SEE_OTHER,
