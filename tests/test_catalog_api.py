@@ -445,3 +445,61 @@ def test_catalog_toml_escapes_every_string_field(client: TestClient, state_dir: 
     assert odd["format"] == odd_format.format
     names = {i.name for i in tui_catalog.load_bytes(body).entries}
     assert names == {entry.name, "odd"}
+
+
+@pytest.mark.parametrize("error", ["fetch", "internal"])
+def test_a_fetch_of_a_deleted_entry_writes_no_status_for_an_entry_added_again(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, error: str
+) -> None:
+    """An operator who deletes an entry while it downloads and adds it
+    again with another ``src`` must not see the old download's progress
+    or error on the new entry."""
+    import threading
+    import time
+
+    from pixie.catalog import _fetcher
+    from pixie.catalog._fetcher import FetchError
+
+    entered, release = threading.Event(), threading.Event()
+
+    def fake_fetch(entry, store, progress=None):  # type: ignore[no-untyped-def]
+        entered.set()
+        release.wait(10)
+        progress({"phase": "downloading", "bytes_downloaded": 1})
+        if error == "fetch":
+            raise FetchError("old src: 404")
+        raise RuntimeError("old src broke")
+
+    monkeypatch.setattr(_fetcher, "fetch", fake_fetch)
+    add = {"name": "x", "src": "https://a.example/x.img", "format": "img"}
+    assert client.post("/catalog/entries", json=add).status_code == 201
+    assert client.post("/catalog/entries/x/fetch").status_code == 202
+    assert entered.wait(5)
+    assert client.delete("/catalog/entries", params={"name": "x"}).status_code == 204
+    again = {**add, "src": "https://b.example/x.img"}
+    assert client.post("/catalog/entries", json=again).status_code == 201
+
+    release.set()
+    events = client.app.state.events_log  # type: ignore[attr-defined]
+    deadline = time.monotonic() + 10
+    while not events.list(kind="catalog.fetch.failed") and time.monotonic() < deadline:
+        time.sleep(0.02)
+
+    assert events.list(kind="catalog.fetch.failed")
+    (row,) = client.get("/catalog").json()["entries"]
+    assert row["src"] == again["src"]
+    assert "fetch_state" not in row and "fetch_error" not in row
+    assert "x" not in client.app.state.fetch_states  # type: ignore[attr-defined]
+
+
+def test_fetch_states_json_omits_the_claim_id(client: TestClient) -> None:
+    from pixie.catalog._routes import claim_fetch_slot
+
+    states = client.app.state.fetch_states  # type: ignore[attr-defined]
+    claim_fetch_slot(states, "x")
+
+    body = client.get("/ui/fetch-states.json").json()
+
+    assert body["x"]["state"] == "fetching"
+    assert "fetch_id" not in body["x"]
+    assert "fetch_id" in states["x"]

@@ -53,6 +53,11 @@ operator-facing summary.
 
 ### Fixed
 
+- **A download of a deleted catalog entry no longer reports on an entry
+  added again under the same name.** When an entry was deleted while it
+  downloaded and added again, for example with a corrected `src`, the
+  new entry showed the old download's progress and then its error. The
+  old download's status is now discarded.
 - **`pixie-lab purge --images` handles an image given without a tag.**
   For a deploy made with `--image ghcr.io/safl/pixie`, purge read the
   image as present when any tag of that repository was, then failed to

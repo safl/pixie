@@ -43,6 +43,7 @@ from pixie.catalog._routes import (
     claim_fetch_slot,
     drop_fetch_state,
     fetch_update_conflicts,
+    mark_unchanged,
     run_fetch,
 )
 from pixie.catalog._routes import router as catalog_router
@@ -2451,7 +2452,12 @@ def create_app() -> FastAPI:
         request: Request,
         _auth: None = Depends(_require_ui_auth),
     ) -> JSONResponse:
-        return JSONResponse(dict(request.app.state.fetch_states))
+        return JSONResponse(
+            {
+                name: {k: v for k, v in st.items() if k != "fetch_id"}
+                for name, st in dict(request.app.state.fetch_states).items()
+            }
+        )
 
     # ---------- machines live refresh --------------------------------
     #
@@ -2548,11 +2554,8 @@ def create_app() -> FastAPI:
         # "already at latest" for ~8 s and the events log carries
         # the operator's click as a catalog.fetch.unchanged event.
         if is_update and _fetch_would_be_noop(entry, store):
-            states[name] = {
-                "state": "unchanged",
-                "at_iso": _now_iso(),
-                "content_sha256": entry.content_sha256,
-            }
+            if not mark_unchanged(states, name, entry.content_sha256):
+                return _list_redirect("/ui/catalog", return_qs)
             if events is not None:
                 events.emit(
                     CATALOG_FETCH_UNCHANGED,
@@ -2570,16 +2573,15 @@ def create_app() -> FastAPI:
                 import time as _time
 
                 _time.sleep(8.0)
-                cur = states.get(name)
-                if cur is not None and cur.get("state") == "unchanged":
-                    states.pop(name, None)
+                drop_fetch_state(states, name, only="unchanged")
 
             request.app.state.fetch_pool.submit(_clear_unchanged)
             return _list_redirect("/ui/catalog", return_qs)
 
         # Atomic in-flight claim (shared with the JSON API): if a fetch is
         # already running for this entry, bounce without spawning a second.
-        if not claim_fetch_slot(states, name):
+        fetch_id = claim_fetch_slot(states, name)
+        if fetch_id is None:
             return _list_redirect("/ui/catalog", return_qs)
         if events is not None:
             events.emit(
@@ -2601,6 +2603,7 @@ def create_app() -> FastAPI:
                     store=store,
                     states=states,
                     log_emit=(events.emit if events is not None else None),
+                    fetch_id=fetch_id,
                 )
             except Exception:
                 return  # run_fetch already recorded the error + emitted FAILED
@@ -2731,7 +2734,7 @@ def create_app() -> FastAPI:
         for e in store.list_entries():
             if e.content_sha256 == sha:
                 store.mark_unfetched(e.name)
-                state.fetch_states.pop(e.name, None)
+                drop_fetch_state(state.fetch_states, e.name)
                 cleared += 1
         log = getattr(state, "events_log", None)
         if log is not None:
