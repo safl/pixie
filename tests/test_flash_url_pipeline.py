@@ -204,3 +204,31 @@ def test_url_flash_stops_the_pipeline_when_a_stage_cannot_start(
 
     assert not worker.is_alive(), "the pipeline hung after a stage failed to start"
     assert [type(e) for e in raised] == [FileNotFoundError]
+
+
+@pytest.mark.parametrize("progress", [None, _no_progress], ids=["quiet", "progress"])
+def test_url_flash_stops_sha256sum_when_tee_cannot_start(
+    tmp_path: Path, served: tuple[Path, str], monkeypatch: pytest.MonkeyPatch, progress: Any
+) -> None:
+    """``sha256sum`` starts before ``tee``, and ``_flash_url`` never gets
+    a handle on it when ``tee`` fails to start."""
+    url = _publish(served, "img", _RAW)
+    started: list[tuple[str, subprocess.Popen[Any]]] = []
+    real_popen = subprocess.Popen
+
+    def popen(args: list[str], *a: Any, **kw: Any) -> subprocess.Popen[Any]:
+        if args[0] == "tee":
+            raise FileNotFoundError("tee")
+        proc = real_popen(args, *a, **kw)
+        started.append((args[0], proc))
+        return proc
+
+    monkeypatch.setattr(flash.subprocess, "Popen", popen)
+    sha = "sha256:" + hashlib.sha256(_RAW).hexdigest()
+
+    with pytest.raises(FileNotFoundError):
+        flash._flash_url(url, _target(tmp_path), progress=progress, expected_sha=sha)
+
+    assert "sha256sum" in [name for name, _ in started]
+    assert [name for name, proc in started if proc.poll() is None] == []
+    assert [name for name, proc in started if proc.stdout and not proc.stdout.closed] == []

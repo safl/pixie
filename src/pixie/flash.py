@@ -1107,6 +1107,7 @@ def _flash_compressed(
     decomp_stderr = subprocess.PIPE if progress is not None else None
     decomp_proc = subprocess.Popen(decompress_cmd, stdout=subprocess.PIPE, stderr=decomp_stderr)
     decomp_log_pump = _start_subprocess_log_pump(decomp_proc, progress, decompress_name)
+    dd_proc: subprocess.Popen[str] | None = None
     try:
         stderr = subprocess.PIPE if progress is not None else None
         dd_proc = subprocess.Popen(
@@ -1129,7 +1130,18 @@ def _flash_compressed(
         dd_rc = dd_proc.wait()
         if pump is not None:
             pump.join(timeout=2)
+    except BaseException:
+        # The decompressor would block on a full pipe and the wait below
+        # would never return.
+        decomp_proc.kill()
+        if dd_proc is not None:
+            dd_proc.kill()
+        if decomp_proc.stdout is not None:
+            decomp_proc.stdout.close()
+        raise
     finally:
+        if dd_proc is not None:
+            dd_proc.wait()
         decomp_rc = decomp_proc.wait()
         if decomp_log_pump is not None:
             decomp_log_pump.join(timeout=2)
@@ -1315,12 +1327,21 @@ def _spawn_hash_tee(src: IO[bytes]) -> tuple[subprocess.Popen[bytes], subprocess
     sha_proc = subprocess.Popen(["sha256sum"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
     assert sha_proc.stdin is not None
     sha_fd = sha_proc.stdin.fileno()
-    tee_proc = subprocess.Popen(
-        ["tee", f"/dev/fd/{sha_fd}"],
-        stdin=src,
-        stdout=subprocess.PIPE,
-        pass_fds=(sha_fd,),
-    )
+    try:
+        tee_proc = subprocess.Popen(
+            ["tee", f"/dev/fd/{sha_fd}"],
+            stdin=src,
+            stdout=subprocess.PIPE,
+            pass_fds=(sha_fd,),
+        )
+    except BaseException:
+        # The caller never receives sha_proc, so it cannot kill or reap it.
+        sha_proc.kill()
+        sha_proc.wait()
+        sha_proc.stdin.close()
+        if sha_proc.stdout is not None:
+            sha_proc.stdout.close()
+        raise
     sha_proc.stdin.close()
     return tee_proc, sha_proc
 
@@ -1475,6 +1496,9 @@ def _flash_url(
         for started in (curl_proc, dl_proc, tee_proc, sha_proc, decomp_proc, dd_proc):
             if started is not None:
                 started.kill()
+        for started in (curl_proc, dl_proc, tee_proc, decomp_proc):
+            if started is not None and started.stdout is not None:
+                started.stdout.close()
         raise
     finally:
         if dd_proc is not None:
