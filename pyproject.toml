@@ -23,6 +23,10 @@ classifiers = [
 # gzip / subprocess-to-zstd for decompression, sqlite3 for state).
 dependencies = [
     "fastapi>=0.115",
+    # Imported directly. fastapi 0.115 accepts pydantic 1, which has no
+    # ``BaseModel.model_dump()``.
+    "pydantic>=2",
+    "starlette>=0.37.2",
     "uvicorn[standard]>=0.30",
     "jinja2>=3.1",
     # SessionMiddleware signs the session cookie; it isn't pulled in
