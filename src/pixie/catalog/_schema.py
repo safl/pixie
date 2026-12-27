@@ -21,7 +21,9 @@ is not written back.
 
 from __future__ import annotations
 
+import datetime
 import logging
+import math
 import tomllib
 from dataclasses import dataclass, field
 from typing import Any
@@ -150,8 +152,8 @@ def parse_catalog_toml(
     unresolved ``netboot_ref`` are reported too, without dropping
     anything. Each report is appended to ``problems`` when the caller
     passes a list, and logged as a warning otherwise. Raises
-    ``ValueError`` (``TOMLDecodeError`` or ``UnicodeDecodeError``) when
-    ``raw`` is not UTF-8 TOML.
+    ``ValueError`` when ``raw`` is not UTF-8 TOML or nests arrays or
+    tables deeper than ``tomllib`` can parse.
 
     Backward-compat: an entry with ``netboot_ref = "<name-string>"``
     (older nosi tags) has the ref resolved to the named sibling's src
@@ -166,11 +168,17 @@ def parse_catalog_toml(
             problems.append(reason)
 
     text = raw.decode("utf-8") if isinstance(raw, bytes) else raw
-    doc = tomllib.loads(text)
+    try:
+        doc = tomllib.loads(text)
+    except RecursionError as exc:
+        raise ValueError("catalog.toml nests arrays or tables too deeply to parse") from exc
 
     version = doc.get("version")
     if version is not None and (type(version) is not int or version != 1):
-        shown = repr(version)
+        if _unstorable(version) == _TOO_DEEP:
+            shown = f"a {type(version).__name__} {_TOO_DEEP}"
+        else:
+            shown = repr(version)
         if len(shown) > 80:
             shown = shown[:80] + "..."
         note(f"unknown version={shown}; parsing anyway")
@@ -198,9 +206,9 @@ def parse_catalog_toml(
         if not isinstance(row, dict):
             note(f"dropped row {index}: a {type(row).__name__}, not a table")
             continue
-        name = str(row.get("name") or "").strip()
-        src = str(row.get("src") or "").strip()
-        fmt = str(row.get("format") or "").strip()
+        name = _scalar_text(row.get("name")).strip()
+        src = _scalar_text(row.get("src")).strip()
+        fmt = _scalar_text(row.get("format")).strip()
         if not (name and src and fmt):
             missing = [k for k, v in (("name", name), ("src", src), ("format", fmt)) if not v]
             label = _clip(name) if name else f"row {index}"
@@ -209,7 +217,7 @@ def parse_catalog_toml(
         if not src.startswith(_FETCHABLE_SCHEMES):
             note(f"dropped {_clip(name)}: src {_clip(src)} is not oras://, http:// or https://")
             continue
-        sha = str(row.get("content_sha256") or row.get("sha256") or "").strip().lower()
+        sha = _scalar_text(row.get("content_sha256") or row.get("sha256")).strip().lower()
         if sha and not is_sha256_hex(sha):
             note(f"dropped {_clip(name)}: sha256 {_clip(sha)} is not 64 hex digits")
             continue
@@ -224,8 +232,8 @@ def parse_catalog_toml(
         except (TypeError, ValueError, OverflowError):
             size_int = 0
 
-        netboot_src = str(row.get("netboot_src") or "").strip()
-        netboot_ref = str(row.get("netboot_ref") or "").strip()
+        netboot_src = _scalar_text(row.get("netboot_src")).strip()
+        netboot_ref = _scalar_text(row.get("netboot_ref")).strip()
         if netboot_ref and not netboot_src:
             _pending_ref[name] = netboot_ref
 
@@ -233,21 +241,25 @@ def parse_catalog_toml(
             name=name,
             src=src,
             format=fmt,
-            arch=str(row.get("arch") or ""),
-            description=str(row.get("description") or ""),
+            arch=_scalar_text(row.get("arch")),
+            description=_scalar_text(row.get("description")),
             netboot_src=netboot_src,
             content_sha256=sha,
             size_bytes=size_int,
-            fetched_at=str(row.get("fetched_at") or ""),
-            added_at=str(row.get("added_at") or now_iso()),
+            fetched_at=_scalar_text(row.get("fetched_at")),
+            added_at=_scalar_text(row.get("added_at")) or now_iso(),
         )
         # Stash anything we haven't consumed so serialise_catalog() can
         # round-trip it.
-        extra = {
-            k: v
-            for k, v in row.items()
-            if k not in _KNOWN_STR_KEYS and k not in ("netboot_ref", "size_bytes", "sha256")
-        }
+        extra: dict[str, Any] = {}
+        for k, v in row.items():
+            if k in _KNOWN_STR_KEYS or k in ("netboot_ref", "size_bytes", "sha256"):
+                continue
+            reason = _unstorable(v)
+            if reason:
+                note(f"{_clip(name)}: dropped key {_clip(k)}, {reason}")
+                continue
+            extra[k] = _json_safe(v)
         if extra:
             entry.extra = extra
         entries.append(entry)
@@ -271,6 +283,59 @@ def parse_catalog_toml(
                     "this catalog; netboot_src left empty"
                 )
     return entries
+
+
+# ``GET /catalog`` fails to serialise a value in ``extra`` that nests
+# about 250 arrays or tables; a catalog row needs far fewer than 32.
+_MAX_EXTRA_DEPTH = 32
+_TOO_DEEP = f"nested deeper than {_MAX_EXTRA_DEPTH} arrays or tables"
+# ``json.dumps`` raises on an int of more than 4300 digits, which a TOML
+# hex, octal or binary literal can give.
+_TOO_BIG = "an integer outside the 64-bit range"
+
+
+def _unstorable(value: Any) -> str | None:
+    """Why the store cannot write ``value`` to ``extra``, or ``None``.
+    Iterative, since ``tomllib`` builds a dotted key of any length
+    without recursing."""
+    stack = [(value, 0)]
+    while stack:
+        item, level = stack.pop()
+        if isinstance(item, (list, dict)):
+            if level == _MAX_EXTRA_DEPTH:
+                return _TOO_DEEP
+            children = item.values() if isinstance(item, dict) else item
+            stack.extend((child, level + 1) for child in children)
+        elif type(item) is int and not -(2**63) <= item < 2**63:
+            return _TOO_BIG
+    return None
+
+
+def _scalar_text(value: Any) -> str:
+    """A TOML scalar as text, a date or time as its ISO 8601 string, and
+    ``""`` for a missing or false value, an array or a table, since
+    ``str()`` of a table 1000 deep raises ``RecursionError`` on Python
+    3.11."""
+    if not value or isinstance(value, (list, dict)):
+        return ""
+    if isinstance(value, (datetime.date, datetime.time)):
+        return value.isoformat()
+    return str(value)
+
+
+def _json_safe(value: Any) -> Any:
+    """``value`` with each TOML date, time and datetime replaced by its
+    ISO 8601 string, and each ``nan``, ``inf`` and ``-inf`` by that
+    string, since the store writes ``extra`` as JSON."""
+    if isinstance(value, (datetime.date, datetime.time)):
+        return value.isoformat()
+    if isinstance(value, float) and not math.isfinite(value):
+        return repr(value)
+    if isinstance(value, list):
+        return [_json_safe(v) for v in value]
+    if isinstance(value, dict):
+        return {k: _json_safe(v) for k, v in value.items()}
+    return value
 
 
 def serialise_catalog(entries: list[CatalogEntry]) -> bytes:

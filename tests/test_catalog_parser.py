@@ -182,6 +182,98 @@ def test_parser_clamps_size_bytes(size: str, expected: int) -> None:
     assert problems == []
 
 
+def test_parser_keeps_toml_dates_and_times_in_extra_as_iso_8601_strings() -> None:
+    body = (
+        b'[[images]]\nname = "a"\nsrc = "https://e/a"\nformat = "img"\n'
+        b"built = 2026-01-02T03:04:05Z\nday = 2026-01-02\nat = 03:04:05\n"
+        b"local = 2026-01-02T03:04:05\nlist = [2026-01-02, 1, true]\n"
+        b'meta = { when = 03:04:05, who = "x", n = 1.5 }\n'
+        b"nan = nan\ninf = +inf\nninf = -inf\nadded_at = 2026-01-02T03:04:05Z\n"
+    )
+    entries, problems = _parse(body)
+
+    assert problems == []
+    assert entries[0].extra == {
+        "built": "2026-01-02T03:04:05+00:00",
+        "day": "2026-01-02",
+        "at": "03:04:05",
+        "local": "2026-01-02T03:04:05",
+        "list": ["2026-01-02", 1, True],
+        "meta": {"when": "03:04:05", "who": "x", "n": 1.5},
+        "nan": "nan",
+        "inf": "inf",
+        "ninf": "-inf",
+    }
+    assert entries[0].added_at == "2026-01-02T03:04:05+00:00"
+
+
+def _nested(depth: int) -> str:
+    return "[" * depth + "1" + "]" * depth
+
+
+def test_parser_drops_an_extra_key_nested_deeper_than_32_levels() -> None:
+    body = (
+        '[[images]]\nname = "a"\nsrc = "https://e/a"\nformat = "img"\n'
+        f"ok = {_nested(32)}\ndeep = {_nested(33)}\n"
+        f"table = {'{ t = ' * 33}1{' }' * 33}\n"
+    ).encode()
+    entries, problems = _parse(body)
+
+    assert sorted(entries[0].extra) == ["ok"]
+    assert problems == [
+        "'a': dropped key 'deep', nested deeper than 32 arrays or tables",
+        "'a': dropped key 'table', nested deeper than 32 arrays or tables",
+    ]
+
+
+@pytest.mark.parametrize(
+    "key", ["x", "added_at", "fetched_at", "description", "arch", "netboot_src"]
+)
+def test_parser_reads_a_dotted_key_of_1000_parts(key: str) -> None:
+    # tomllib on Python 3.11 to 3.13 raises on a key of more than 1000
+    # parts, and str() of a table 1000 deep raises RecursionError on 3.11.
+    dotted = ".".join([key] + ["k"] * 999)
+    body = f'[[images]]\nname = "a"\nsrc = "https://e/a"\nformat = "img"\n{dotted} = 1\n'
+    entries, problems = _parse(body.encode())
+    e = entries[0]
+    assert e.extra == {}
+    assert (e.fetched_at, e.description, e.arch, e.netboot_src) == ("", "", "", "")
+    assert e.added_at.endswith("Z")
+    expected = ["'a': dropped key 'x', nested deeper than 32 arrays or tables"]
+    assert problems == (expected if key == "x" else [])
+
+
+def test_parser_reports_a_version_nested_deeper_than_32_levels() -> None:
+    body = "version." + ".".join(["k"] * 999) + ' = 1\n[[images]]\nname = "a"\n'
+    assert _parse(body.encode())[1][0] == (
+        "unknown version=a dict nested deeper than 32 arrays or tables; parsing anyway"
+    )
+
+
+def test_parser_drops_an_extra_key_with_an_integer_outside_64_bits() -> None:
+    body = (
+        '[[images]]\nname = "a"\nsrc = "https://e/a"\nformat = "img"\n'
+        f"ok = [{2**63 - 1}, {-(2**63)}]\nbig = 0x{'f' * 4000}\n"
+        f"nested = {{ a = [0x{'f' * 16}] }}\nedge = {2**63}\n"
+    )
+    entries, problems = _parse(body.encode())
+
+    assert entries[0].extra == {"ok": [2**63 - 1, -(2**63)]}
+    assert problems == [
+        "'a': dropped key 'big', an integer outside the 64-bit range",
+        "'a': dropped key 'nested', an integer outside the 64-bit range",
+        "'a': dropped key 'edge', an integer outside the 64-bit range",
+    ]
+
+
+def test_parser_raises_value_error_on_nesting_tomllib_cannot_parse() -> None:
+    body = f'[[images]]\nname = "a"\nsrc = "https://e/a"\nformat = "img"\nx = {_nested(2000)}\n'
+    with pytest.raises(ValueError, match="nests arrays or tables too deeply"):
+        _parse(body.encode())
+    with pytest.raises(tui_catalog.CatalogError, match="too deeply"):
+        tui_catalog.load_bytes(body.encode())
+
+
 def test_tui_loads_the_rows_the_server_keeps() -> None:
     catalog = tui_catalog.load_bytes(_MIXED, source="test")
 
@@ -676,3 +768,69 @@ def test_import_entry_waits_for_another_processs_write(tmp_path: Path) -> None:
     entry = store.get_entry("x")
     assert entry is not None
     assert entry.content_sha256 == _SHA_A
+
+
+def test_import_stores_every_row_when_one_has_a_toml_datetime(
+    client: TestClient, catalog_server: _CatalogServer
+) -> None:
+    catalog_server.body = (
+        b'version = 1\n[[images]]\nname = "a"\nsrc = "https://e/a"\nformat = "img"\n'
+        b'[[images]]\nname = "b"\nsrc = "https://e/b"\nformat = "img"\n'
+        b"built = 2026-01-02T03:04:05Z\n"
+        b'[[images]]\nname = "c"\nsrc = "https://e/c"\nformat = "img"\n'
+    )
+
+    _import(client, catalog_server)
+
+    names = sorted(e["name"] for e in client.get("/catalog").json()["entries"])
+    assert names == ["a", "b", "c"]
+    assert _entry(client, "b")["extra"] == {"built": "2026-01-02T03:04:05+00:00"}
+    assert _import_events(client)[0]["details"]["count"] == 3
+
+
+def test_import_drops_a_deeply_nested_key_and_lists_the_catalog(
+    client: TestClient, catalog_server: _CatalogServer
+) -> None:
+    catalog_server.body = (
+        'version = 1\n[[images]]\nname = "a"\nsrc = "https://e/a"\nformat = "img"\n'
+        f"ok = {_nested(32)}\ndeep = {_nested(300)}\n"
+    ).encode()
+
+    _import(client, catalog_server)
+
+    response = client.get("/catalog")
+    assert response.status_code == 200
+    assert sorted(response.json()["entries"][0]["extra"]) == ["ok"]
+    assert _import_events(client)[0]["details"]["problems"] == [
+        "'a': dropped key 'deep', nested deeper than 32 arrays or tables"
+    ]
+
+
+def test_import_of_nesting_tomllib_cannot_parse_reports_the_failure(
+    client: TestClient, catalog_server: _CatalogServer
+) -> None:
+    catalog_server.body = f"x = {_nested(2000)}\n".encode()
+
+    page = _import(client, catalog_server)
+
+    assert "Import failed: catalog.toml nests arrays or tables too deeply" in page.text
+    failed = client.get("/events", params={"kind": "catalog.import.failed"}).json()["events"]
+    assert len(failed) == 1
+
+
+def test_import_stores_every_row_when_one_has_a_4000_digit_integer(
+    client: TestClient, catalog_server: _CatalogServer
+) -> None:
+    catalog_server.body = (
+        'version = 1\n[[images]]\nname = "a"\nsrc = "https://e/a"\nformat = "img"\n'
+        f'[[images]]\nname = "b"\nsrc = "https://e/b"\nformat = "img"\nbig = 0x{"f" * 4000}\n'
+        '[[images]]\nname = "c"\nsrc = "https://e/c"\nformat = "img"\n'
+    ).encode()
+
+    _import(client, catalog_server)
+
+    names = sorted(e["name"] for e in client.get("/catalog").json()["entries"])
+    assert names == ["a", "b", "c"]
+    assert _import_events(client)[0]["details"]["problems"] == [
+        "'b': dropped key 'big', an integer outside the 64-bit range"
+    ]
