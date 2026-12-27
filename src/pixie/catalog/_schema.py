@@ -1,4 +1,4 @@
-"""Catalog entry schema + TOML parse/serialize.
+"""Catalog entry schema and the catalog.toml parser.
 
 A catalog entry captures what the operator staged and what pixie
 learned about it after Fetch. Two entry shapes share the schema:
@@ -16,7 +16,7 @@ of this shape unpack into
 Cross-references between the two shapes are by URL (``netboot_src``),
 NOT by name. The name-based ``netboot_ref`` field that older nosi
 tags shipped is resolved on read to the named sibling's ``src`` and
-is not written back.
+is not kept in ``extra``.
 """
 
 from __future__ import annotations
@@ -34,8 +34,7 @@ from pixie.images import BINDABLE_FORMATS, is_sha256_hex
 _log = logging.getLogger(__name__)
 
 # Known scalar-string fields on a catalog entry. Any key not listed here
-# or consumed by the parser is kept in ``extra`` on read;
-# ``serialise_catalog`` writes back its ``str`` and ``int`` values.
+# or consumed by the parser is kept in ``extra`` on read.
 _KNOWN_STR_KEYS: tuple[str, ...] = (
     "name",
     "src",
@@ -77,9 +76,8 @@ class CatalogEntry:
     size_bytes: int = 0
     fetched_at: str = ""
     added_at: str = field(default_factory=now_iso)
-    # Unknown TOML keys we round-trip so a future pixie schema addition
-    # (or an operator-hand-edited catalog with fields we don't parse)
-    # survives.
+    # The TOML keys the parser does not read, so a field that a newer
+    # nosi or an operator adds is stored and returned by GET /catalog.
     extra: dict[str, Any] = field(default_factory=dict)
 
     def is_fetched(self) -> bool:
@@ -249,8 +247,6 @@ def parse_catalog_toml(
             fetched_at=_scalar_text(row.get("fetched_at")),
             added_at=_scalar_text(row.get("added_at")) or now_iso(),
         )
-        # Stash anything we haven't consumed so serialise_catalog() can
-        # round-trip it.
         extra: dict[str, Any] = {}
         for k, v in row.items():
             if k in _KNOWN_STR_KEYS or k in ("netboot_ref", "size_bytes", "sha256"):
@@ -336,43 +332,3 @@ def _json_safe(value: Any) -> Any:
     if isinstance(value, dict):
         return {k: _json_safe(v) for k, v in value.items()}
     return value
-
-
-def serialise_catalog(entries: list[CatalogEntry]) -> bytes:
-    """Serialise entries back to TOML matching the nosi shape.
-
-    Hand-rolled emitter (no ``tomli_w`` dep): the schema is flat, and a
-    conservative "known keys only" emitter beats surprising an operator
-    with re-quoted strings from a general TOML writer.
-    """
-    lines: list[str] = ["version = 1", ""]
-    for e in entries:
-        lines.append("[[images]]")
-        for key in (
-            "name",
-            "src",
-            "format",
-            "arch",
-            "description",
-            "netboot_src",
-            "content_sha256",
-            "fetched_at",
-            "added_at",
-        ):
-            val = getattr(e, key, "") or ""
-            if not val:
-                continue
-            escaped = str(val).replace("\\", "\\\\").replace('"', '\\"')
-            lines.append(f'{key} = "{escaped}"')
-        if e.size_bytes:
-            lines.append(f"size_bytes = {e.size_bytes}")
-        for key, val in e.extra.items():
-            # Only round-trip scalar strings/ints; anything else came
-            # from an unusual source and we don't want to reformat it.
-            if isinstance(val, str):
-                escaped = val.replace("\\", "\\\\").replace('"', '\\"')
-                lines.append(f'{key} = "{escaped}"')
-            elif isinstance(val, int):
-                lines.append(f"{key} = {val}")
-        lines.append("")
-    return "\n".join(lines).encode("utf-8")

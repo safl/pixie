@@ -1,5 +1,5 @@
-"""Catalog schema: parse + serialize round-trip, plus the loose-parse
-guard on the legacy ``netboot_ref`` field.
+"""Catalog schema: the parser's known fields and ``extra``, plus the
+loose-parse guard on the legacy ``netboot_ref`` field.
 """
 
 from __future__ import annotations
@@ -8,7 +8,7 @@ import logging
 
 import pytest
 
-from pixie.catalog._schema import CatalogEntry, parse_catalog_toml, serialise_catalog
+from pixie.catalog._schema import CatalogEntry, parse_catalog_toml
 
 _NOSI_SHAPE = b"""
 version = 1
@@ -29,7 +29,7 @@ arch = "x86_64"
 """
 
 
-def test_parse_and_serialise_roundtrip_preserves_known_fields() -> None:
+def test_parse_reads_the_known_fields() -> None:
     entries = parse_catalog_toml(_NOSI_SHAPE)
     assert len(entries) == 2
 
@@ -40,12 +40,7 @@ def test_parse_and_serialise_roundtrip_preserves_known_fields() -> None:
     assert disk.netboot_src.endswith(":2026.W28")
     assert bundle.format == "tar.gz"
     assert bundle.is_bindable() is False
-
-    out = serialise_catalog(entries)
-    assert b"netboot_src = " in out
-    # Serialise emits only pixie's canonical shape (no netboot_ref
-    # sneaks in via the extra dict).
-    assert b"netboot_ref" not in out
+    assert disk.extra == bundle.extra == {}
 
 
 def test_legacy_netboot_ref_resolves_when_target_present(
@@ -79,10 +74,8 @@ format = "tar.gz"
     assert by_name["distro headless"].netboot_src == "oras://example/distro-headless-netboot:tag"
     # Bundle entry itself gets no netboot_src (no back-ref).
     assert by_name["distro headless netboot bundle"].netboot_src == ""
-    # Serialise emits netboot_src (URL), not netboot_ref (name).
-    out = serialise_catalog(entries)
-    assert b"netboot_src = " in out
-    assert b"netboot_ref" not in out
+    # The parser reads netboot_ref into netboot_src, not into extra.
+    assert by_name["distro headless"].extra == {}
     # No warning emitted -- resolution succeeded.
     assert not any("netboot_ref" in rec.message for rec in caplog.records)
 
@@ -164,7 +157,7 @@ def test_to_dict_shape() -> None:
     assert "content_sha256" not in d
 
 
-def test_unknown_keys_are_round_tripped_via_extra() -> None:
+def test_unknown_keys_are_kept_in_extra() -> None:
     """Future nosi fields survive a pixie that doesn't know them."""
     toml = b"""
 version = 1
@@ -178,6 +171,3 @@ another = "here"
 """
     entries = parse_catalog_toml(toml)
     assert entries[0].extra == {"future_field": "some-value", "another": "here"}
-    out = serialise_catalog(entries).decode()
-    assert 'future_field = "some-value"' in out
-    assert 'another = "here"' in out
