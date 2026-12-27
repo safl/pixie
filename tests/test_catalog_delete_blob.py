@@ -219,3 +219,33 @@ def test_export_row_marked_running_without_a_process_does_not_warn(client: TestC
     r = _delete(c)
     assert r.headers["location"] == "/ui/catalog/ubuntu"
     assert not blob.parent.exists()
+
+
+def test_delete_keeps_the_claim_of_a_fetch_in_flight(client: TestClient) -> None:
+    from pixie.catalog._routes import claim_fetch_slot
+
+    c = authed(client)
+    _seed(client)
+    states = client.app.state.fetch_states
+    held = claim_fetch_slot(states, "ubuntu-alias")
+    states["ubuntu"] = {"state": "error", "error": "404"}
+
+    _delete(c)
+
+    assert states["ubuntu-alias"]["fetch_id"] == held
+    assert "ubuntu" not in states
+
+
+def test_fetch_of_an_entry_at_latest_leaves_a_fetch_in_flight_alone(client: TestClient) -> None:
+    from pixie.catalog._routes import claim_fetch_slot
+
+    c = authed(client)
+    _seed(client)
+    states = client.app.state.fetch_states
+    held = claim_fetch_slot(states, "ubuntu")
+
+    r = c.post("/ui/catalog/fetch", data={"name": "ubuntu"}, follow_redirects=False)
+
+    assert r.status_code == 303
+    assert states["ubuntu"]["fetch_id"] == held
+    assert client.app.state.events_log.list(kind="catalog.fetch.unchanged") == []

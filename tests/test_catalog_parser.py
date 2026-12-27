@@ -616,7 +616,7 @@ def test_a_fetch_that_an_import_overtook_fails_and_marks_nothing(
 
     server, url, _thread = _spawn_server()
     events: list[str] = []
-    states: dict[str, dict[str, Any]] = {"x": {"state": "fetching"}}
+    states: dict[str, dict[str, Any]] = {}
     try:
         store = CatalogStore(tmp_path)
         snapshot = CatalogEntry(name="x", src=url, format="img")
@@ -668,7 +668,7 @@ def test_a_fetch_of_a_fetched_row_that_changed_fails(change: str, tmp_path: Path
     else:
         store.mark_unfetched("x")
     events: list[str] = []
-    states: dict[str, dict[str, Any]] = {"x": {"state": "fetching"}}
+    states: dict[str, dict[str, Any]] = {}
     with pytest.raises(FetchError, match="changed or removed during the fetch"):
         run_fetch(
             name="x",
@@ -688,7 +688,7 @@ def test_a_fetch_whose_row_was_deleted_leaves_no_status(tmp_path: Path) -> None:
     from tests.test_fetch_progress import _spawn_server
 
     server, url, _thread = _spawn_server()
-    states: dict[str, dict[str, Any]] = {"x": {"state": "fetching"}}
+    states: dict[str, dict[str, Any]] = {}
     try:
         store = CatalogStore(tmp_path)
         snapshot = CatalogEntry(name="x", src=url, format="img")
@@ -834,3 +834,158 @@ def test_import_stores_every_row_when_one_has_a_4000_digit_integer(
     assert _import_events(client)[0]["details"]["problems"] == [
         "'b': dropped key 'big', an integer outside the 64-bit range"
     ]
+
+
+def test_a_fetch_without_a_claim_claims_the_slot_and_stops_writing_once_dropped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The live-env setup calls run_fetch without claim_fetch_slot."""
+    from pixie.catalog import _fetcher
+    from pixie.catalog._fetcher import FetchError
+    from pixie.catalog._routes import run_fetch
+    from pixie.catalog._store import CatalogStore
+
+    store = CatalogStore(tmp_path)
+    entry = CatalogEntry(name="x", src="https://e/x.img", format="img")
+    store.upsert(entry)
+    states: dict[str, dict[str, Any]] = {}
+    seen: list[str] = []
+
+    def fake_fetch(entry, store, progress=None):  # type: ignore[no-untyped-def]
+        seen.append(states["x"]["state"])
+        states.pop("x")  # the entry's status was dropped, as a delete does
+        progress({"phase": "downloading", "bytes_downloaded": 1})
+        raise FetchError("404")
+
+    monkeypatch.setattr(_fetcher, "fetch", fake_fetch)
+    with pytest.raises(FetchError):
+        run_fetch(name="x", entry=entry, store=store, states=states)
+
+    assert seen == ["fetching"]
+    assert states == {}
+
+
+def test_a_fetch_without_a_claim_leaves_a_held_claim_alone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pixie.catalog import _fetcher
+    from pixie.catalog._fetcher import FetchError
+    from pixie.catalog._routes import claim_fetch_slot, run_fetch
+    from pixie.catalog._store import CatalogStore
+
+    store = CatalogStore(tmp_path)
+    entry = CatalogEntry(name="x", src="https://e/x.img", format="img")
+    store.upsert(entry)
+    states: dict[str, dict[str, Any]] = {}
+    held = claim_fetch_slot(states, "x")
+
+    def fake_fetch(entry, store, progress=None):  # type: ignore[no-untyped-def]
+        progress({"phase": "downloading", "bytes_downloaded": 1})
+        raise FetchError("404")
+
+    monkeypatch.setattr(_fetcher, "fetch", fake_fetch)
+    with pytest.raises(FetchError):
+        run_fetch(name="x", entry=entry, store=store, states=states)
+
+    assert states["x"]["fetch_id"] == held
+    assert states["x"]["state"] == "fetching"
+    assert "phase" not in states["x"]
+
+
+def test_unchanged_status_is_not_recorded_or_dropped_over_a_fetch_in_flight() -> None:
+    from pixie.catalog._routes import claim_fetch_slot, drop_fetch_state, mark_unchanged
+
+    states: dict[str, dict[str, Any]] = {}
+    held = claim_fetch_slot(states, "x")
+
+    assert mark_unchanged(states, "x", _SHA_A) is False
+    drop_fetch_state(states, "x", only="unchanged")
+    assert states["x"]["fetch_id"] == held
+
+    states["y"] = {"state": "error", "error": "404"}
+    drop_fetch_state(states, "y", only="unchanged")
+    assert states["y"]["state"] == "error"
+
+    assert mark_unchanged(states, "z", _SHA_A) is True
+    drop_fetch_state(states, "z", only="unchanged")
+    assert "z" not in states
+
+
+def test_a_fetch_without_a_claim_reports_done_after_the_claim_holder_failed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The fetch without a claim marked the row fetched, so the row's
+    status must not stay the claim holder's error."""
+    from pixie.catalog import _fetcher
+    from pixie.catalog._fetcher import FetchResult
+    from pixie.catalog._routes import claim_fetch_slot, run_fetch
+    from pixie.catalog._store import CatalogStore
+
+    store = CatalogStore(tmp_path)
+    entry = CatalogEntry(name="x", src="https://e/x.img", format="img")
+    store.upsert(entry)
+    states: dict[str, dict[str, Any]] = {}
+    claim_fetch_slot(states, "x")
+
+    def fake_fetch(entry, store, progress=None):  # type: ignore[no-untyped-def]
+        progress({"phase": "downloading", "bytes_downloaded": 1})
+        assert states["x"].get("phase") is None  # no progress over the held claim
+        states["x"] = {"state": "error", "error": "manual fetch failed"}
+        store.mark_fetched("x", content_sha256=_SHA_A, size_bytes=1)
+        return FetchResult(name="x", content_sha256=_SHA_A, size_bytes=1, format="img")
+
+    monkeypatch.setattr(_fetcher, "fetch", fake_fetch)
+    run_fetch(name="x", entry=entry, store=store, states=states)
+
+    assert states["x"]["state"] == "done"
+
+
+def test_a_fetch_without_a_claim_that_succeeds_leaves_a_fetch_in_flight_alone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pixie.catalog import _fetcher
+    from pixie.catalog._fetcher import FetchResult
+    from pixie.catalog._routes import claim_fetch_slot, run_fetch
+    from pixie.catalog._store import CatalogStore
+
+    store = CatalogStore(tmp_path)
+    entry = CatalogEntry(name="x", src="https://e/x.img", format="img")
+    store.upsert(entry)
+    states: dict[str, dict[str, Any]] = {}
+    held = claim_fetch_slot(states, "x")
+    monkeypatch.setattr(
+        _fetcher,
+        "fetch",
+        lambda entry, store, progress=None: FetchResult(
+            name="x", content_sha256=_SHA_A, size_bytes=1, format="img"
+        ),
+    )
+
+    run_fetch(name="x", entry=entry, store=store, states=states)
+
+    assert states["x"]["fetch_id"] == held
+    assert states["x"]["state"] == "fetching"
+
+
+def test_a_fetch_without_a_claim_writes_no_status_once_the_entry_was_deleted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pixie.catalog import _fetcher
+    from pixie.catalog._fetcher import FetchResult
+    from pixie.catalog._routes import claim_fetch_slot, run_fetch
+    from pixie.catalog._store import CatalogStore
+
+    store = CatalogStore(tmp_path)
+    entry = CatalogEntry(name="x", src="https://e/x.img", format="img")
+    store.upsert(entry)
+    states: dict[str, dict[str, Any]] = {}
+    claim_fetch_slot(states, "x")
+
+    def fake_fetch(entry, store, progress=None):  # type: ignore[no-untyped-def]
+        states.pop("x")  # the entry was deleted, which drops its status
+        return FetchResult(name="x", content_sha256=_SHA_A, size_bytes=1, format="img")
+
+    monkeypatch.setattr(_fetcher, "fetch", fake_fetch)
+    run_fetch(name="x", entry=entry, store=store, states=states)
+
+    assert states == {}

@@ -16,6 +16,7 @@ from __future__ import annotations
 import contextlib
 import logging
 import threading
+import uuid
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
@@ -47,25 +48,52 @@ _log = logging.getLogger(__name__)
 _FETCH_LOCK = threading.Lock()
 
 
-def claim_fetch_slot(states: dict[str, dict[str, Any]], name: str) -> bool:
+def claim_fetch_slot(states: dict[str, dict[str, Any]], name: str) -> str | None:
     """Atomically claim the in-flight fetch slot for ``name``. Marks the
-    entry ``fetching`` and returns True if it was free; returns False if a
-    fetch is already in flight. Shared by the JSON API + the operator UI
-    so neither can spawn a duplicate download from two clicks."""
+    entry ``fetching`` and returns the claim's ``fetch_id`` for
+    :func:`run_fetch` if the slot was free; returns None if a fetch is
+    already in flight. Shared by the JSON API + the operator UI so neither
+    can spawn a duplicate download from two clicks."""
+    with _FETCH_LOCK:
+        if states.get(name, {}).get("state") == "fetching":
+            return None
+        return _claim(states, name)
+
+
+def _claim(states: dict[str, dict[str, Any]], name: str) -> str:
+    fetch_id = uuid.uuid4().hex
+    states[name] = {
+        "state": "fetching",
+        "started_at": now_iso(),
+        "error": None,
+        "fetch_id": fetch_id,
+    }
+    return fetch_id
+
+
+def drop_fetch_state(states: dict[str, dict[str, Any]], name: str, only: str | None = None) -> None:
+    """Remove ``name``'s fetch status unless a fetch is in flight, or,
+    with ``only``, unless the status is ``only``. Under the lock
+    :func:`claim_fetch_slot` takes, so a fetch that starts between the
+    check and the removal keeps its ``fetching`` marker."""
+    with _FETCH_LOCK:
+        current = states.get(name, {}).get("state")
+        if current != "fetching" and (only is None or current == only):
+            states.pop(name, None)
+
+
+def mark_unchanged(states: dict[str, dict[str, Any]], name: str, content_sha256: str) -> bool:
+    """Record that a Fetch found ``name`` already at ``content_sha256``.
+    Returns False, and records nothing, while a fetch is in flight."""
     with _FETCH_LOCK:
         if states.get(name, {}).get("state") == "fetching":
             return False
-        states[name] = {"state": "fetching", "started_at": now_iso(), "error": None}
+        states[name] = {
+            "state": "unchanged",
+            "at_iso": now_iso(),
+            "content_sha256": content_sha256,
+        }
     return True
-
-
-def drop_fetch_state(states: dict[str, dict[str, Any]], name: str) -> None:
-    """Remove ``name``'s fetch status unless a fetch is in flight. Under
-    the lock :func:`claim_fetch_slot` takes, so a fetch that starts
-    between the check and the removal keeps its ``fetching`` marker."""
-    with _FETCH_LOCK:
-        if states.get(name, {}).get("state") != "fetching":
-            states.pop(name, None)
 
 
 def fetch_update_conflicts(state: Any, content_sha256: str) -> tuple[list[str], list[str]]:
@@ -144,7 +172,8 @@ def _fetch_states(request: Request) -> dict[str, dict[str, Any]]:
     """Per-name fetch tracker used by ``GET /catalog`` to advertise
     in-flight / error state to the operator UI. Each value has a
     ``state`` of ``fetching``, ``done``, ``unchanged`` or ``error``.
-    ``fetching``, ``done`` and ``error`` values carry ``started_at``; a
+    ``fetching``, ``done`` and ``error`` values carry ``started_at`` and
+    the ``fetch_id`` of the claim :func:`run_fetch` writes under; a
     ``fetching`` value adds ``error: None`` and the progress keys, an
     ``error`` value adds the ``error`` string, and an ``unchanged`` value
     has ``at_iso`` and ``content_sha256`` instead.
@@ -344,6 +373,7 @@ def run_fetch(
     states: dict[str, dict[str, Any]],
     log_emit: Callable[..., Any] | None = None,
     extra_progress: Callable[[dict[str, Any]], None] | None = None,
+    fetch_id: str | None = None,
 ) -> FetchResult:
     """Shared worker for every 'fetch a catalog entry' path: the JSON API
     (:func:`start_fetch`), the operator UI Fetch button
@@ -362,21 +392,45 @@ def run_fetch(
     this records the error state, emits ``CATALOG_FETCH_FAILED``, and
     RE-RAISES so a sequential caller (live-env setup) stops;
     fire-and-forget callers suppress.
+
+    ``fetch_id`` is the claim :func:`claim_fetch_slot` returned; without
+    one, ``run_fetch`` claims the slot itself unless another fetch holds
+    it, and then writes only ``done``, over the status a finished fetch
+    left, since its success marks the row fetched. The status is written
+    only while ``states[name]`` still holds that claim, so a fetch whose
+    entry was deleted, and perhaps added again under the same name, does
+    not write its status onto the new row.
     """
-    started = states.get(name, {}).get("started_at")
+    guest = False
+    with _FETCH_LOCK:
+        if fetch_id is None:
+            if states.get(name, {}).get("state") == "fetching":
+                fetch_id, guest = uuid.uuid4().hex, True
+            else:
+                fetch_id = _claim(states, name)
+        started = states.get(name, {}).get("started_at")
+
+    def _write(state: dict[str, Any] | None) -> None:
+        with _FETCH_LOCK:
+            current = states.get(name, {})
+            done_as_guest = (
+                guest
+                and state is not None
+                and state["state"] == "done"
+                and current.get("state") not in (None, "fetching")
+            )
+            if current.get("fetch_id") != fetch_id and not done_as_guest:
+                return
+            if state is None:
+                states.pop(name)
+            else:
+                states[name] = {**state, "fetch_id": fetch_id}
 
     def _report(payload: dict[str, Any]) -> None:
         # Merge each phase transition into the row so the poller sees
         # phase + bytes_downloaded / total_bytes while state stays
         # "fetching" (keeps the in-flight guards + button-disable live).
-        row = states.get(name) or {}
-        merged: dict[str, Any] = {
-            "state": "fetching",
-            "started_at": row.get("started_at"),
-            "error": None,
-        }
-        merged.update(payload)
-        states[name] = merged
+        _write({"state": "fetching", "started_at": started, "error": None, **payload})
         if extra_progress is not None:
             extra_progress(payload)
 
@@ -387,17 +441,17 @@ def run_fetch(
         result = _fetcher.fetch(entry, store, progress=_report)
     except FetchError as exc:
         if store.get_entry(name) is None:
-            # The row was deleted during the fetch. An error status
-            # would attach to a later row of the same name.
-            states.pop(name, None)
+            # The row was deleted but its status not yet dropped: the
+            # delete routes drop the status after removing the row.
+            _write(None)
         else:
-            states[name] = {"state": "error", "started_at": started, "error": str(exc)}
+            _write({"state": "error", "started_at": started, "error": str(exc)})
         if log_emit is not None:
             log_emit(CATALOG_FETCH_FAILED, subject_kind="entry", subject_id=name, summary=str(exc))
         raise
     except Exception as exc:
         _log.exception("catalog fetch for %r failed internally", name)
-        states[name] = {"state": "error", "started_at": started, "error": f"internal: {exc}"}
+        _write({"state": "error", "started_at": started, "error": f"internal: {exc}"})
         if log_emit is not None:
             log_emit(
                 CATALOG_FETCH_FAILED,
@@ -406,7 +460,7 @@ def run_fetch(
                 summary=f"internal: {exc}",
             )
         raise
-    states[name] = {"state": "done", "started_at": started}
+    _write({"state": "done", "started_at": started})
     if log_emit is not None:
         log_emit(
             CATALOG_FETCH_DONE,
@@ -457,7 +511,8 @@ async def start_fetch(
             )
 
     states = _fetch_states(request)
-    if not claim_fetch_slot(states, name):
+    fetch_id = claim_fetch_slot(states, name)
+    if fetch_id is None:
         # In-flight already; return the current state instead of spawning
         # a second task (the claim is atomic across request threads).
         return {"state": "fetching", "started_at": states[name].get("started_at")}
@@ -478,7 +533,14 @@ async def start_fetch(
         # CATALOG_FETCH_FAILED itself, then re-raises for sequential
         # callers; here we suppress so the discarded Future doesn't warn.
         with contextlib.suppress(Exception):
-            run_fetch(name=name, entry=entry, store=store, states=states, log_emit=log_emit)
+            run_fetch(
+                name=name,
+                entry=entry,
+                store=store,
+                states=states,
+                log_emit=log_emit,
+                fetch_id=fetch_id,
+            )
 
     pool.submit(_bg)
     return {"state": "fetching", "started_at": states[name].get("started_at")}
