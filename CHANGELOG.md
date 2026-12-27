@@ -53,6 +53,12 @@ operator-facing summary.
 
 ### Fixed
 
+- **A rejected Save on the page of a deleted machine shows the error.**
+  When a machine was deleted from the Machines page while its own page
+  was open, a Save there that pixie rejected, for example for an overlay
+  that no longer exists, returned the operator to the Machines page with
+  no message. The Machines page now shows "Bind rejected:" and the
+  reason.
 - **pixie-lab requires pydantic 2.** pixie imports `pydantic` and
   `starlette` directly but declared only `fastapi`, and fastapi 0.115
   through 0.125 accept pydantic 1. With pydantic 1 installed, pixie

@@ -547,7 +547,8 @@ class MachinesStore:
         """
         canon = normalise_mac(mac)
         if boot_mode not in BOOT_MODES:
-            raise ValueError(f"unknown boot_mode {boot_mode!r}; valid: {sorted(BOOT_MODES)}")
+            # Capped: the UI flashes the message, which a session cookie carries.
+            raise ValueError(f"unknown boot_mode {boot_mode[:64]!r}; valid: {sorted(BOOT_MODES)}")
         if image_content_sha256 and not is_sha256_hex(image_content_sha256):
             raise ValueError("image_content_sha256 must be 64 lowercase hex chars")
         labels_json = _labels_to_json(list(labels or []))
