@@ -768,3 +768,81 @@ def test_verify_streamed_digest_mismatch_raises() -> None:
     with pytest.raises(FlashIntegrityError):
         flash._verify_streamed_digest("sha256:aaa", "sha256:bbb", "http://u")
     flash._verify_streamed_digest("sha256:aaa", "sha256:aaa", "http://u")  # no raise
+
+
+@pytest.mark.parametrize("progress", [None, lambda _event: None], ids=["quiet", "progress"])
+def test_compressed_flash_stops_the_decompressor_when_dd_cannot_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, progress
+) -> None:
+    """The decompressor's output is larger than a pipe buffer, so it
+    blocks writing until something reads it or kills it."""
+    import gzip
+    import threading
+
+    image = tmp_path / "disk.img.gz"
+    image.write_bytes(gzip.compress(os.urandom(1 << 20)))
+    started: list[tuple[str, subprocess.Popen]] = []
+    real_popen = subprocess.Popen
+
+    def popen(args, *a, **kw):
+        if args[0] == "dd":
+            raise FileNotFoundError("dd")
+        proc = real_popen(args, *a, **kw)
+        started.append((args[0], proc))
+        return proc
+
+    monkeypatch.setattr(flash.subprocess, "Popen", popen)
+    raised: list[BaseException] = []
+
+    def run() -> None:
+        try:
+            flash._flash_gz(image, tmp_path / "target", progress=progress)
+        except BaseException as exc:
+            raised.append(exc)
+
+    worker = threading.Thread(target=run, daemon=True)
+    worker.start()
+    worker.join(20)
+    alive = [name for name, proc in started if proc.poll() is None]
+    for _name, proc in started:
+        proc.kill()
+
+    assert not worker.is_alive(), "the flash hung after dd failed to start"
+    assert [type(e) for e in raised] == [FileNotFoundError]
+    assert [name for name, _ in started] == ["gzip"]
+    assert alive == []
+    assert started[0][1].stdout.closed
+
+
+@pytest.mark.parametrize("progress", [None, lambda _event: None], ids=["quiet", "progress"])
+def test_compressed_flash_reaps_dd_and_the_decompressor_when_the_wait_raises(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, progress
+) -> None:
+    import gzip
+
+    image = tmp_path / "disk.img.gz"
+    image.write_bytes(gzip.compress(os.urandom(1 << 20)))
+    started: list[tuple[str, subprocess.Popen]] = []
+    real_popen = subprocess.Popen
+
+    class FailingWait(real_popen):  # type: ignore[misc,valid-type]
+        failed = False
+
+        def wait(self, timeout=None):
+            if not FailingWait.failed:
+                FailingWait.failed = True
+                raise RuntimeError("interrupted")
+            return super().wait(timeout)
+
+    def popen(args, *a, **kw):
+        proc = (FailingWait if args[0] == "dd" else real_popen)(args, *a, **kw)
+        started.append((args[0], proc))
+        return proc
+
+    monkeypatch.setattr(flash.subprocess, "Popen", popen)
+
+    with pytest.raises(RuntimeError, match="interrupted"):
+        flash._flash_gz(image, tmp_path / "target", progress=progress)
+
+    assert [name for name, _ in started] == ["gzip", "dd"]
+    assert [name for name, proc in started if proc.returncode is None] == []

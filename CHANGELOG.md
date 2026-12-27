@@ -53,6 +53,13 @@ operator-facing summary.
 
 ### Fixed
 
+- **A flash stops every started stage when a later stage cannot
+  start.** Flashing a local `img.gz`, `img.xz`, `img.zst` or `img.bz2`
+  hung when `dd` could not start, because the decompressor blocked
+  writing to a pipe nothing read. A flash from a URL with a digest to
+  check starts `sha256sum` before `tee`; when `tee` could not start, the
+  flash stopped every other stage, but `sha256sum` kept running until
+  Python garbage-collected its input pipe.
 - **A rejected Save on the page of a deleted machine shows the error.**
   When a machine was deleted from the Machines page while its own page
   was open, a Save there that pixie rejected, for example for an overlay
