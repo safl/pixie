@@ -1,9 +1,10 @@
 """Every runtime dependency in pyproject.toml is imported by ``src/pixie``,
-and the packages the live-env builder vendors next to the CLI are exactly
-the third-party imports the CLI reaches. A dependency that nothing
-imports is still installed by every user and copied into every live-env
-image; a CLI import the builder does not vendor fails on the live env
-with ModuleNotFoundError."""
+every third-party package ``src/pixie`` names in an import statement is
+a runtime dependency, and the packages the live-env builder vendors next
+to the CLI are exactly the third-party imports the CLI reaches. A
+dependency that nothing imports is still installed by every user and
+copied into every live-env image; a CLI import the builder does not
+vendor fails on the live env with ModuleNotFoundError."""
 
 from __future__ import annotations
 
@@ -138,6 +139,13 @@ def test_every_runtime_dependency_is_imported() -> None:
         if dep not in _INDIRECT and dep.replace("-", "_") not in imported
     ]
     assert unused == []
+
+
+def test_every_third_party_import_is_a_runtime_dependency() -> None:
+    # A package that is installed only as another dependency's dependency
+    # can be dropped or resolved to an incompatible version by it.
+    declared = {dep.replace("-", "_") for dep in _runtime_deps()}
+    assert sorted(_third_party(_all_pixie_modules()) - declared) == []
 
 
 def test_indirect_dependencies_are_runtime_dependencies() -> None:

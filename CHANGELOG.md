@@ -53,6 +53,13 @@ operator-facing summary.
 
 ### Fixed
 
+- **pixie-lab requires pydantic 2.** pixie imports `pydantic` and
+  `starlette` directly but declared only `fastapi`, and fastapi 0.115
+  through 0.125 accept pydantic 1. With pydantic 1 installed, pixie
+  returned an internal server error for `POST /catalog/entries`, since
+  pydantic 1 has no `model_dump()`. `pydantic>=2` and
+  `starlette>=0.37.2` are now runtime dependencies, and a CI test fails
+  when `src/pixie` imports a third-party package that is not one.
 - **Import stores rows that carry a TOML date or time in a key pixie
   does not read.** A value such as `built = 2026-01-02T03:04:05Z` made
   Import fail with an internal server error, after storing the rows
