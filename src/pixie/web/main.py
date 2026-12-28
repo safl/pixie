@@ -1992,6 +1992,7 @@ def create_app() -> FastAPI:
         for e in store.list_entries():
             if e.content_sha256 == sha:
                 store.mark_unfetched(e.name)
+                drop_fetch_state(state.fetch_states, e.name)
                 cleared += 1
         events = getattr(state, "events_log", None)
         if events is not None:

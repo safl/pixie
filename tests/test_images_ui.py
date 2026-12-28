@@ -261,6 +261,21 @@ def test_ui_image_delete_gc_unused(client: TestClient) -> None:
     assert state.catalog_store.get_entry("ubuntu").content_sha256 == ""  # sha cleared
 
 
+def test_ui_image_delete_clears_the_fetch_status_of_the_entries(client: TestClient) -> None:
+    state = client.app.state
+    state.catalog_store.upsert(
+        CatalogEntry(name="ubuntu", src="oras://x/y:latest", format="img.gz", content_sha256=_SHA)
+    )
+    blob = state.catalog_store.blob_path(_SHA)
+    blob.parent.mkdir(parents=True, exist_ok=True)
+    blob.write_bytes(b"\x00" * 4096)
+    state.fetch_states["ubuntu"] = {"state": "done", "started_at": "t0"}
+
+    authed(client).post(f"/ui/images/{_SHA}/delete", follow_redirects=False)
+
+    assert "ubuntu" not in state.fetch_states
+
+
 def test_ui_image_delete_refuses_while_in_use(client: TestClient) -> None:
     c = authed(client)
     state = client.app.state

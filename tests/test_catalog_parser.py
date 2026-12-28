@@ -702,6 +702,162 @@ def test_a_fetch_whose_row_was_deleted_leaves_no_status(tmp_path: Path) -> None:
     assert states == {}
 
 
+@pytest.mark.parametrize("change", ["import", "import-then-fetched", "unfetched", "delete"])
+def test_a_fetch_whose_row_changed_after_it_was_marked_fetched_reports_no_done(
+    change: str, client: TestClient, catalog_server: _CatalogServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An Import that resets the row, a delete of its blob or of the row,
+    between ``mark_fetched`` and the status write leaves the row without
+    the fetched bytes, so the fetch must not report ``done``."""
+    from pixie.catalog import _fetcher
+    from pixie.catalog._fetcher import FetchError, stream_bytes_to_blob
+    from pixie.catalog._routes import claim_fetch_slot, run_fetch
+
+    state = client.app.state  # type: ignore[attr-defined]
+    snapshot = CatalogEntry(name="x", src="https://e/x.img", format="img")
+    state.catalog_store.upsert(snapshot)
+
+    def fetch_then_change(entry, store, progress=None):  # type: ignore[no-untyped-def]
+        result = stream_bytes_to_blob(b"bytes", entry, store)
+        if change.startswith("import"):
+            catalog_server.body = _row(name="x", src="https://e/other.img", format="img")
+            _import(client, catalog_server)
+            if change == "import-then-fetched":
+                store.mark_fetched("x", content_sha256=_SHA_A, size_bytes=1)
+        elif change == "unfetched":
+            store.mark_unfetched("x")
+        else:
+            assert (
+                authed(client).delete("/catalog/entries", params={"name": "x"}).status_code == 204
+            )
+        return result
+
+    monkeypatch.setattr(_fetcher, "fetch", fetch_then_change)
+    fetch_id = claim_fetch_slot(state.fetch_states, "x")
+    with pytest.raises(FetchError, match="changed or removed during the fetch"):
+        run_fetch(
+            name="x",
+            entry=snapshot,
+            store=state.catalog_store,
+            states=state.fetch_states,
+            log_emit=state.events_log.emit,
+            fetch_id=fetch_id,
+        )
+
+    assert not state.events_log.list(kind="catalog.fetch.done")
+    assert state.events_log.list(kind="catalog.fetch.failed")
+    if change != "delete":
+        assert state.fetch_states["x"]["state"] == "error"
+    else:
+        assert "x" not in state.fetch_states
+
+
+def test_a_fetch_reports_done_after_an_import_that_pins_the_fetched_sha(
+    client: TestClient, catalog_server: _CatalogServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Import keeps the fetch fields of a row whose ``sha256`` it pins,
+    even with another ``src``, so the row still holds the fetched bytes."""
+    import hashlib
+
+    from pixie.catalog import _fetcher
+    from pixie.catalog._fetcher import stream_bytes_to_blob
+    from pixie.catalog._routes import claim_fetch_slot, run_fetch
+
+    state = client.app.state  # type: ignore[attr-defined]
+    snapshot = CatalogEntry(name="x", src="https://e/x.img", format="img")
+    state.catalog_store.upsert(snapshot)
+
+    def fetch_then_import(entry, store, progress=None):  # type: ignore[no-untyped-def]
+        result = stream_bytes_to_blob(b"bytes", entry, store)
+        sha = hashlib.sha256(b"bytes").hexdigest()
+        catalog_server.body = _pinned_row("https://mirror/x.img", sha=sha)
+        _import(client, catalog_server)
+        return result
+
+    monkeypatch.setattr(_fetcher, "fetch", fetch_then_import)
+    fetch_id = claim_fetch_slot(state.fetch_states, "x")
+    run_fetch(
+        name="x",
+        entry=snapshot,
+        store=state.catalog_store,
+        states=state.fetch_states,
+        log_emit=state.events_log.emit,
+        fetch_id=fetch_id,
+    )
+
+    assert state.fetch_states["x"]["state"] == "done"
+    assert state.events_log.list(kind="catalog.fetch.done")
+    assert _entry(client, "x")["src"] == "https://mirror/x.img"
+
+
+def test_a_status_drop_waits_until_the_done_event_is_logged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An Import that resets the row just after the fetch's check drops
+    the ``done`` status, and its own event follows the ``done`` event."""
+    from pixie.catalog import _fetcher
+    from pixie.catalog._fetcher import stream_bytes_to_blob
+    from pixie.catalog._routes import claim_fetch_slot, drop_fetch_state, run_fetch
+    from pixie.catalog._store import CatalogStore
+
+    store = CatalogStore(tmp_path)
+    entry = CatalogEntry(name="x", src="https://e/x.img", format="img")
+    store.upsert(entry)
+    states: dict[str, dict[str, Any]] = {}
+    fetch_id = claim_fetch_slot(states, "x")
+    monkeypatch.setattr(
+        _fetcher,
+        "fetch",
+        lambda entry, store, progress=None: stream_bytes_to_blob(b"b", entry, store),
+    )
+    drop = threading.Thread(target=drop_fetch_state, args=(states, "x"))
+    waited: list[bool] = []
+
+    def log_emit(kind: str, **kw: Any) -> None:
+        drop.start()
+        drop.join(0.2)
+        waited.append(drop.is_alive())
+
+    run_fetch(
+        name="x", entry=entry, store=store, states=states, log_emit=log_emit, fetch_id=fetch_id
+    )
+    drop.join(5)
+
+    assert waited == [True]
+    assert "x" not in states
+
+
+def test_a_fetch_whose_done_event_cannot_be_logged_keeps_the_done_status(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sqlite3
+
+    from pixie.catalog import _fetcher
+    from pixie.catalog._fetcher import stream_bytes_to_blob
+    from pixie.catalog._routes import claim_fetch_slot, run_fetch
+    from pixie.catalog._store import CatalogStore
+
+    store = CatalogStore(tmp_path)
+    entry = CatalogEntry(name="x", src="https://e/x.img", format="img")
+    store.upsert(entry)
+    states: dict[str, dict[str, Any]] = {}
+    fetch_id = claim_fetch_slot(states, "x")
+    monkeypatch.setattr(
+        _fetcher,
+        "fetch",
+        lambda entry, store, progress=None: stream_bytes_to_blob(b"b", entry, store),
+    )
+
+    def log_emit(kind: str, **kw: Any) -> None:
+        raise sqlite3.OperationalError("database is locked")
+
+    with pytest.raises(sqlite3.OperationalError):
+        run_fetch(
+            name="x", entry=entry, store=store, states=states, log_emit=log_emit, fetch_id=fetch_id
+        )
+    assert states["x"]["state"] == "done"
+
+
 def test_import_of_a_new_row_drops_a_stale_fetch_status(
     client: TestClient, catalog_server: _CatalogServer
 ) -> None:
@@ -953,14 +1109,12 @@ def test_a_fetch_without_a_claim_that_succeeds_leaves_a_fetch_in_flight_alone(
     store.upsert(entry)
     states: dict[str, dict[str, Any]] = {}
     held = claim_fetch_slot(states, "x")
-    monkeypatch.setattr(
-        _fetcher,
-        "fetch",
-        lambda entry, store, progress=None: FetchResult(
-            name="x", content_sha256=_SHA_A, size_bytes=1, format="img"
-        ),
-    )
 
+    def fake_fetch(entry, store, progress=None):  # type: ignore[no-untyped-def]
+        store.mark_fetched("x", content_sha256=_SHA_A, size_bytes=1)
+        return FetchResult(name="x", content_sha256=_SHA_A, size_bytes=1, format="img")
+
+    monkeypatch.setattr(_fetcher, "fetch", fake_fetch)
     run_fetch(name="x", entry=entry, store=store, states=states)
 
     assert states["x"]["fetch_id"] == held
@@ -971,7 +1125,7 @@ def test_a_fetch_without_a_claim_writes_no_status_once_the_entry_was_deleted(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from pixie.catalog import _fetcher
-    from pixie.catalog._fetcher import FetchResult
+    from pixie.catalog._fetcher import FetchError, FetchResult
     from pixie.catalog._routes import claim_fetch_slot, run_fetch
     from pixie.catalog._store import CatalogStore
 
@@ -982,10 +1136,13 @@ def test_a_fetch_without_a_claim_writes_no_status_once_the_entry_was_deleted(
     claim_fetch_slot(states, "x")
 
     def fake_fetch(entry, store, progress=None):  # type: ignore[no-untyped-def]
-        states.pop("x")  # the entry was deleted, which drops its status
+        store.mark_fetched("x", content_sha256=_SHA_A, size_bytes=1)
+        store.delete("x")
+        states.pop("x")  # the delete routes drop the status after the row
         return FetchResult(name="x", content_sha256=_SHA_A, size_bytes=1, format="img")
 
     monkeypatch.setattr(_fetcher, "fetch", fake_fetch)
-    run_fetch(name="x", entry=entry, store=store, states=states)
+    with pytest.raises(FetchError, match="changed or removed during the fetch"):
+        run_fetch(name="x", entry=entry, store=store, states=states)
 
     assert states == {}
