@@ -26,6 +26,7 @@ import shutil
 import subprocess
 import tarfile
 import tempfile
+import threading
 import time
 import zlib
 from collections.abc import Callable
@@ -451,20 +452,42 @@ _WHOLE_DISK_IMG_FORMATS = DECOMPRESSED_ON_FETCH | {"img"}
 
 
 _ROW_CHANGED = "{name}: the catalog row was changed or removed during the fetch; fetch again"
+_BUNDLE_REMOVED = "{name}: the unpacked netboot bundle was removed during the fetch; fetch again"
+
+# Held by remove_unused_artifacts and by _record_fetch, so a row is not
+# marked fetched with a bundle that a removal deleted.
+_ARTIFACTS_LOCK = threading.Lock()
+
+
+def remove_unused_artifacts(store: CatalogStore, content_sha256: str) -> None:
+    """Remove the unpacked netboot bundle for ``content_sha256`` unless a
+    row holds that sha. The Images page lists blobs only, and a bundle
+    has no blob, so nothing else can delete an unpacked bundle no row
+    holds. An empty sha, an unfetched row's, names no bundle."""
+    if not content_sha256:
+        return
+    with _ARTIFACTS_LOCK:
+        if content_sha256 not in store.content_shas_in_use():
+            shutil.rmtree(store.artifact_dir(content_sha256), ignore_errors=True)
 
 
 def _record_fetch(store: CatalogStore, entry: CatalogEntry, sha256: str, size: int) -> None:
     """Record the fetched sha on ``entry``'s row, or raise when the row no
-    longer has the ``src`` and ``format`` this fetch read. A disk image's
+    longer has the ``src`` and ``format`` this fetch read. For a netboot
+    bundle, also raise when the unpacked ``manifest.json`` is gone,
+    removed by an Import after the unpack. A disk image's
     blob then stays on disk, listed on the Images page; a netboot
     bundle's artifact directory, which the Images page does not list, is
     removed unless another row holds its sha."""
-    if store.mark_fetched(
-        entry.name, content_sha256=sha256, size_bytes=size, src=entry.src, fmt=entry.format
-    ):
-        return
-    if entry.format == "tar.gz" and sha256 not in store.content_shas_in_use():
-        shutil.rmtree(store.artifact_dir(sha256), ignore_errors=True)
+    with _ARTIFACTS_LOCK:
+        if entry.format == "tar.gz" and not store.artifact_path(sha256, "manifest.json").is_file():
+            raise FetchError(_BUNDLE_REMOVED.format(name=entry.name))
+        if store.mark_fetched(
+            entry.name, content_sha256=sha256, size_bytes=size, src=entry.src, fmt=entry.format
+        ):
+            return
+    if entry.format == "tar.gz":
+        remove_unused_artifacts(store, sha256)
     raise FetchError(_ROW_CHANGED.format(name=entry.name))
 
 
