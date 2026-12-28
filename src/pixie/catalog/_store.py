@@ -148,14 +148,23 @@ class CatalogStore:
             return "new"
         return "kept" if kept else "reset"
 
-    def delete(self, name: str) -> bool:
+    def delete(self, name: str, cleared: list[str] | None = None) -> bool:
         """Remove an entry by name. Returns True iff a row was removed.
-        Blob + artifact bytes are NOT deleted here; they may be shared
-        by other entries with the same content_sha256. GC (refcount
-        walk) lives on a caller in the routes layer."""
+        The sha the row held, if any, is appended to ``cleared``, read
+        in the same transaction. Blob + artifact bytes are NOT deleted
+        here; they may be shared by other entries with the same
+        content_sha256."""
         with WRITE_LOCK, connect(self.db_path) as conn:
-            cur = conn.execute("DELETE FROM catalog_entries WHERE name = ?", (name,))
-            return cur.rowcount > 0
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT content_sha256 FROM catalog_entries WHERE name = ?", (name,)
+            ).fetchone()
+            if row is None:
+                return False
+            conn.execute("DELETE FROM catalog_entries WHERE name = ?", (name,))
+        if row["content_sha256"] and cleared is not None:
+            cleared.append(str(row["content_sha256"]))
+        return True
 
     def mark_unfetched(self, name: str) -> None:
         """Reverse of :meth:`mark_fetched`: clear the row's fetched

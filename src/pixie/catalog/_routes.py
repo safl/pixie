@@ -27,7 +27,13 @@ from pydantic import BaseModel, Field
 
 from pixie._util import blob_url, now_iso
 from pixie.catalog import _fetcher
-from pixie.catalog._fetcher import FetchError, FetchResult, entry_from_dict, served_format
+from pixie.catalog._fetcher import (
+    FetchError,
+    FetchResult,
+    entry_from_dict,
+    remove_unused_artifacts,
+    served_format,
+)
 from pixie.catalog._store import CatalogStore
 from pixie.events._kinds import (
     CATALOG_ENTRY_ADDED,
@@ -347,15 +353,19 @@ def delete_entry(
     _auth: None = Depends(require_auth),
 ) -> Response:
     """Delete a catalog entry by name (``?name=<name>`` query param).
-    Blob + artifact bytes are NOT removed here even if the entry was
-    the last reference; a separate GC route walks the store."""
+    A disk image's blob stays on disk, listed on the Images page; a
+    netboot bundle's unpacked files are removed unless another entry
+    holds the bundle."""
     store = _get_store(request)
-    if not store.delete(name):
+    cleared: list[str] = []
+    if not store.delete(name, cleared):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"no entry with name={name!r}",
         )
     _fetch_states(request).pop(name, None)
+    for sha in cleared:
+        remove_unused_artifacts(store, sha)
     _emit_event(
         request,
         CATALOG_ENTRY_DELETED,

@@ -45,7 +45,7 @@
 </nav>
 {% endblock %}
 {% block content %}
-{{ page_description('journal-code', 'Sources: the URLs pixie can fetch. Add an entry with a source URL, then Fetch to pull the bytes; a fetched disk-image source materialises an Image (follow the Image link for its footprint, live NBD/overlay usage, and delete/GC). Deleting a source here leaves any fetched bytes on disk - reclaim those from Images.') }}
+{{ page_description('journal-code', 'Sources: the URLs pixie can fetch. Add an entry with a source URL, then Fetch to pull the bytes; a fetched disk-image source materialises an Image (follow the Image link for its footprint, live NBD/overlay usage, and delete/GC). Deleting a disk-image source here leaves its fetched bytes on disk - reclaim those from Images. Deleting a netboot bundle source removes its unpacked files.') }}
 <div class="card" id="entries">
     {# Card header: title/label on the left, filter form inline in
        the middle, pagination + per-page on the right -- same
@@ -220,8 +220,13 @@
                             </button>
                         </form>
                         <form method="post" action="/ui/catalog/delete" class="d-inline"
+                              {% if e.format == 'tar.gz' %}
+                              title="Delete this catalog entry and its unpacked netboot bundle, unless another entry holds the bundle."
+                              onsubmit="return confirm('Delete catalog entry {{ e.name }}? Its unpacked netboot bundle is removed unless another entry holds it.');">
+                              {% else %}
                               title="Delete this catalog entry (does not delete the fetched blob)."
                               onsubmit="return confirm('Delete catalog entry {{ e.name }}? The fetched blob stays on disk.');">
+                              {% endif %}
                             <input type="hidden" name="name" value="{{ e.name }}">
                             <input type="hidden" name="return_qs" value="{{ request.url.query }}">
                             <button type="submit"

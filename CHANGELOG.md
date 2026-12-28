@@ -72,6 +72,20 @@ operator-facing summary.
   the same bundle. A download of the same bundle for another entry that
   overlaps the removal fails with "the unpacked netboot bundle was
   removed during the fetch".
+- **Deleting a netboot bundle entry removes its unpacked files.** The
+  Images page lists blobs only, and a bundle has none, so the unpacked
+  kernel and initrd of a deleted bundle entry stayed on disk with no page
+  to delete them from. Both the Catalog page's Delete and
+  `DELETE /catalog/entries` now remove them unless another entry holds
+  the same bundle. A machine that is downloading the bundle's kernel or
+  initrd at that moment fails its boot; a new boot already failed once
+  the entry was deleted.
+- **A netboot bundle fetch no longer loses its files to a concurrent
+  delete or fetch.** A Delete blob on the Catalog page that overlapped
+  another entry's fetch of the same bundle could leave that entry
+  fetched without the unpacked files. Two entries that fetched the same
+  bundle at once could replace the unpacked files while a machine read
+  them, or fail with an internal error.
 - **Delete on the Images page clears the fetch status of the entries
   that held the image.** The Catalog page kept showing done for an
   entry whose image was deleted there.

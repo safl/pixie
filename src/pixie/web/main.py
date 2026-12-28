@@ -39,7 +39,7 @@ from starlette.middleware.sessions import SessionMiddleware
 
 import pixie
 from pixie.catalog import DEFAULT_CATALOG_URL, NOSI_CATALOG_URL
-from pixie.catalog._fetcher import remove_unused_artifacts
+from pixie.catalog._fetcher import remove_artifacts_and_unfetch, remove_unused_artifacts
 from pixie.catalog._routes import (
     claim_fetch_slot,
     drop_fetch_state,
@@ -2674,8 +2674,15 @@ def create_app() -> FastAPI:
                     url=f"/ui/catalog/{name}?warn_delete=1",
                     status_code=status.HTTP_303_SEE_OTHER,
                 )
-        store.delete(name)
+        cleared: list[str] = []
+        store.delete(name, cleared)
         request.app.state.fetch_states.pop(name, None)
+        for sha in cleared:
+            # The Images page lists blobs only, so nothing else removes
+            # a netboot bundle's unpacked files. Unlike Delete blob, no
+            # use blocks the removal: the boot path finds a bundle
+            # through its row, which is gone.
+            remove_unused_artifacts(store, sha)
         events = getattr(request.app.state, "events_log", None)
         if events is not None:
             events.emit(
@@ -2730,14 +2737,10 @@ def create_app() -> FastAPI:
                 state.exports_store.delete(exp.name)
         with contextlib_suppress(FileNotFoundError, OSError):
             shutil.rmtree(store.blob_path(sha).parent)
-        with contextlib_suppress(FileNotFoundError, OSError):
-            shutil.rmtree(store.artifact_dir(sha))
-        cleared = 0
-        for e in store.list_entries():
-            if e.content_sha256 == sha:
-                store.mark_unfetched(e.name)
-                drop_fetch_state(state.fetch_states, e.name)
-                cleared += 1
+        unfetched = remove_artifacts_and_unfetch(store, sha)
+        for unfetched_name in unfetched:
+            drop_fetch_state(state.fetch_states, unfetched_name)
+        cleared = len(unfetched)
         log = getattr(state, "events_log", None)
         if log is not None:
             log.emit(

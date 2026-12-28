@@ -278,8 +278,13 @@
             </button>
         </form>
         <form method="post" action="/ui/catalog/delete" class="d-inline"
+              {% if entry.format == 'tar.gz' %}
+              title="delete this catalog entry and its unpacked netboot bundle, unless another entry holds the bundle"
+              onsubmit="return confirm('Delete catalog entry {{ entry.name }}? Its unpacked netboot bundle is removed unless another entry holds it.');">
+              {% else %}
               title="delete this catalog entry (the row); on-disk bytes are not touched here -- use Delete blob for that"
               onsubmit="return confirm('Delete catalog entry {{ entry.name }}? The on-disk blob (if any) stays; use Delete blob for the bytes.');">
+              {% endif %}
             <input type="hidden" name="name" value="{{ entry.name }}">
             <button type="submit" class="btn btn-sm btn-outline-danger">
                 <i class="bi bi-trash me-1"></i>Delete entry
