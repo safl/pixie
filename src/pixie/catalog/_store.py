@@ -102,7 +102,7 @@ class CatalogStore:
         with WRITE_LOCK, connect(self.db_path) as conn:
             _write_row(conn, entry)
 
-    def import_entry(self, entry: CatalogEntry) -> ImportOutcome:
+    def import_entry(self, entry: CatalogEntry, cleared: list[str] | None = None) -> ImportOutcome:
         """Insert or update an entry read from a catalog TOML.
 
         A TOML's ``sha256``, ``size_bytes`` and ``fetched_at`` describe
@@ -111,7 +111,8 @@ class CatalogStore:
         its sha resolve through, when the TOML row has the same ``src``
         and ``format`` or pins the sha the row already holds. Otherwise
         its bytes no longer match the row and the row becomes unfetched
-        (``"reset"``). ``added_at`` is kept for an existing row.
+        (``"reset"``), and the sha it held, if any, is appended to
+        ``cleared``. ``added_at`` is kept for an existing row.
 
         ``BEGIN IMMEDIATE`` takes SQLite's write lock before the SELECT,
         so a writer in another process cannot change the row between the
@@ -141,6 +142,8 @@ class CatalogStore:
                     added_at=old.added_at if old else entry.added_at,
                 ),
             )
+        if old is not None and not kept and old.content_sha256 and cleared is not None:
+            cleared.append(old.content_sha256)
         if old is None:
             return "new"
         return "kept" if kept else "reset"

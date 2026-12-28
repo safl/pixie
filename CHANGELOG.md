@@ -65,6 +65,13 @@ operator-facing summary.
   logged `catalog.fetch.done`, while the entry was not fetched. When the
   entry itself was deleted, the Events page logged `catalog.fetch.done`.
   The download now fails with "changed or removed during the fetch".
+- **Import removes the unpacked files of a netboot bundle it resets.**
+  When Import changed a fetched bundle entry's `src` or format, the
+  bundle's unpacked kernel and initrd stayed on disk, and no page listed
+  them for deletion. Import now removes them unless another entry holds
+  the same bundle. A download of the same bundle for another entry that
+  overlaps the removal fails with "the unpacked netboot bundle was
+  removed during the fetch".
 - **Delete on the Images page clears the fetch status of the entries
   that held the image.** The Catalog page kept showing done for an
   entry whose image was deleted there.

@@ -39,6 +39,7 @@ from starlette.middleware.sessions import SessionMiddleware
 
 import pixie
 from pixie.catalog import DEFAULT_CATALOG_URL, NOSI_CATALOG_URL
+from pixie.catalog._fetcher import remove_unused_artifacts
 from pixie.catalog._routes import (
     claim_fetch_slot,
     drop_fetch_state,
@@ -2788,14 +2789,21 @@ def create_app() -> FastAPI:
         store = request.app.state.catalog_store
         fetch_states = request.app.state.fetch_states
         added = 0
-        for entry in entries:
-            outcome = store.import_entry(entry)
-            added += outcome == "new"
-            # A fetch status belongs to the source it was for, and a new
-            # row has none. A running fetch keeps its marker and ends in
-            # an error, since its bytes are not the new source's.
-            if outcome != "kept":
-                drop_fetch_state(fetch_states, entry.name)
+        cleared: list[str] = []
+        try:
+            for entry in entries:
+                outcome = store.import_entry(entry, cleared=cleared)
+                added += outcome == "new"
+                # A fetch status belongs to the source it was for, and a new
+                # row has none. A running fetch keeps its marker and ends in
+                # an error, since its bytes are not the new source's.
+                if outcome != "kept":
+                    drop_fetch_state(fetch_states, entry.name)
+        finally:
+            # Also after an error, since the resets before it are committed.
+            for sha in cleared:
+                # A reset leaves the row's old netboot bundle, if any, held by no row.
+                remove_unused_artifacts(store, sha)
         log = getattr(request.app.state, "events_log", None)
         if log is not None:
             log.emit(

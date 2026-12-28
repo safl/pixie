@@ -894,6 +894,191 @@ def test_an_overtaken_bundle_fetch_removes_its_unpacked_files(shared: bool, tmp_
     assert store.artifact_dir(sha).is_dir() is shared
 
 
+@pytest.mark.parametrize("change", ["src", "format", "shared", "kept"])
+def test_import_that_resets_a_bundle_removes_its_unpacked_files(
+    change: str, client: TestClient, catalog_server: _CatalogServer
+) -> None:
+    """The Images page lists blobs only, so an unpacked bundle no row
+    holds after the reset would stay on disk with nothing to delete it
+    from. A bundle another row holds, or that the Import keeps, stays."""
+    import hashlib
+
+    from pixie.catalog._fetcher import stream_bytes_to_blob
+    from tests.test_catalog_api import _tiny_bundle_bytes
+
+    store = client.app.state.catalog_store  # type: ignore[attr-defined]
+    payload = _tiny_bundle_bytes()
+    sha = hashlib.sha256(payload).hexdigest()
+    bundle = CatalogEntry(name="x", src="https://e/a.tgz", format="tar.gz")
+    store.upsert(bundle)
+    stream_bytes_to_blob(payload, bundle, store)
+    if change == "shared":
+        store.upsert(CatalogEntry(name="other", src="https://e/o.tgz", format="tar.gz"))
+        store.mark_fetched("other", content_sha256=sha, size_bytes=len(payload))
+    assert store.artifact_dir(sha).is_dir()
+
+    if change == "format":
+        catalog_server.body = _row(name="x", src="https://e/a.tgz", format="img")
+    elif change == "kept":
+        catalog_server.body = _row(name="x", src="https://e/a.tgz", format="tar.gz")
+    else:
+        catalog_server.body = _row(name="x", src="https://e/b.tgz", format="tar.gz")
+    _import(client, catalog_server)
+
+    assert _entry(client, "x")["fetched"] is (change == "kept")
+    assert store.artifact_dir(sha).is_dir() is (change in ("shared", "kept"))
+
+
+def test_import_that_resets_an_unfetched_bundle_keeps_the_other_bundles(
+    client: TestClient, catalog_server: _CatalogServer
+) -> None:
+    import hashlib
+
+    from pixie.catalog._fetcher import stream_bytes_to_blob
+    from tests.test_catalog_api import _tiny_bundle_bytes
+
+    store = client.app.state.catalog_store  # type: ignore[attr-defined]
+    payload = _tiny_bundle_bytes()
+    fetched = CatalogEntry(name="other", src="https://e/o.tgz", format="tar.gz")
+    store.upsert(fetched)
+    stream_bytes_to_blob(payload, fetched, store)
+    store.upsert(CatalogEntry(name="x", src="https://e/a.tgz", format="tar.gz"))
+    catalog_server.body = _row(name="x", src="https://e/b.tgz", format="tar.gz")
+    _import(client, catalog_server)
+
+    assert store.artifact_dir(hashlib.sha256(payload).hexdigest()).is_dir()
+
+
+def test_import_that_fails_after_a_reset_removes_the_reset_bundles_files(
+    client: TestClient, catalog_server: _CatalogServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import hashlib
+    import sqlite3
+
+    from pixie.catalog._fetcher import stream_bytes_to_blob
+    from tests.test_catalog_api import _tiny_bundle_bytes
+
+    store = client.app.state.catalog_store  # type: ignore[attr-defined]
+    payload = _tiny_bundle_bytes()
+    bundle = CatalogEntry(name="x", src="https://e/a.tgz", format="tar.gz")
+    store.upsert(bundle)
+    stream_bytes_to_blob(payload, bundle, store)
+    import_entry = store.import_entry
+
+    def fail_on_y(entry: CatalogEntry, cleared: list[str] | None = None) -> str:
+        if entry.name == "y":
+            raise sqlite3.OperationalError("database is locked")
+        return import_entry(entry, cleared)
+
+    monkeypatch.setattr(store, "import_entry", fail_on_y)
+    catalog_server.body = (
+        _row(name="x", src="https://e/b.tgz", format="tar.gz")
+        + b'[[images]]\nname = "y"\nsrc = "https://e/y.img"\nformat = "img"\n'
+    )
+    with pytest.raises(sqlite3.OperationalError):
+        _import(client, catalog_server)
+
+    assert not store.artifact_dir(hashlib.sha256(payload).hexdigest()).exists()
+
+
+def test_a_bundle_fetch_whose_files_an_import_removed_fails(
+    client: TestClient, catalog_server: _CatalogServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Row ``y`` fetches the bundle row ``x`` holds. An Import that resets
+    ``x`` after ``y`` unpacked but before ``y`` is marked fetched removes
+    the files, so ``y`` must not be marked fetched without them."""
+    import hashlib
+
+    from pixie.catalog import _fetcher
+    from pixie.catalog._fetcher import FetchError, stream_bytes_to_blob
+    from tests.test_catalog_api import _tiny_bundle_bytes
+
+    store = client.app.state.catalog_store  # type: ignore[attr-defined]
+    payload = _tiny_bundle_bytes()
+    sha = hashlib.sha256(payload).hexdigest()
+    x = CatalogEntry(name="x", src="https://e/a.tgz", format="tar.gz")
+    store.upsert(x)
+    stream_bytes_to_blob(payload, x, store)
+    y = CatalogEntry(name="y", src="https://e/y.tgz", format="tar.gz")
+    store.upsert(y)
+    record = _fetcher._record_fetch
+
+    def import_then_record(*args, **kwargs):  # type: ignore[no-untyped-def]
+        catalog_server.body = _row(name="x", src="https://e/b.tgz", format="tar.gz")
+        _import(client, catalog_server)
+        record(*args, **kwargs)
+
+    monkeypatch.setattr(_fetcher, "_record_fetch", import_then_record)
+    with pytest.raises(FetchError, match="unpacked netboot bundle was removed during the fetch"):
+        stream_bytes_to_blob(payload, y, store)
+
+    assert _entry(client, "y")["fetched"] is False
+    assert not store.artifact_dir(sha).exists()
+
+
+def test_a_bundle_fetch_waits_for_a_removal_in_progress(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import hashlib
+
+    from pixie.catalog import _fetcher
+    from pixie.catalog._fetcher import FetchError, remove_unused_artifacts, stream_bytes_to_blob
+    from pixie.catalog._store import CatalogStore
+    from tests.test_catalog_api import _tiny_bundle_bytes
+
+    store = CatalogStore(tmp_path)
+    payload = _tiny_bundle_bytes()
+    sha = hashlib.sha256(payload).hexdigest()
+    x = CatalogEntry(name="x", src="https://e/a.tgz", format="tar.gz")
+    store.upsert(x)
+    stream_bytes_to_blob(payload, x, store)
+    store.import_entry(CatalogEntry(name="x", src="https://e/b.tgz", format="tar.gz"))
+    y = CatalogEntry(name="y", src="https://e/y.tgz", format="tar.gz")
+    store.upsert(y)
+
+    errors: list[str] = []
+
+    def record_y() -> None:
+        try:
+            _fetcher._record_fetch(store, y, sha, len(payload))
+        except FetchError as exc:
+            errors.append(str(exc))
+
+    recorder = threading.Thread(target=record_y)
+    in_use = store.content_shas_in_use
+    waited: list[bool] = []
+
+    def in_use_then_record() -> set[str]:
+        shas = in_use()
+        recorder.start()
+        recorder.join(0.2)
+        waited.append(recorder.is_alive())
+        return shas
+
+    monkeypatch.setattr(store, "content_shas_in_use", in_use_then_record)
+    remove_unused_artifacts(store, sha)
+    recorder.join(5)
+
+    assert waited == [True]
+    assert errors and "unpacked netboot bundle was removed" in errors[0]
+    entry = store.get_entry("y")
+    assert entry is not None and not entry.is_fetched()
+
+
+def test_import_entry_reports_the_sha_a_reset_clears(tmp_path: Path) -> None:
+    from pixie.catalog._store import CatalogStore
+
+    store = CatalogStore(tmp_path)
+    cleared: list[str] = []
+    store.import_entry(CatalogEntry(name="x", src="https://e/a.img", format="img"), cleared)
+    store.mark_fetched("x", content_sha256=_SHA_A, size_bytes=1)
+    store.import_entry(CatalogEntry(name="x", src="https://e/a.img", format="img"), cleared)
+    assert cleared == []
+    store.import_entry(CatalogEntry(name="x", src="https://e/b.img", format="img"), cleared)
+    store.import_entry(CatalogEntry(name="x", src="https://e/c.img", format="img"), cleared)
+    assert cleared == [_SHA_A]
+
+
 def test_import_entry_waits_for_another_processs_write(tmp_path: Path) -> None:
     """A write committed by another connection between import_entry's
     read and its write must not be overwritten with the stale row."""
