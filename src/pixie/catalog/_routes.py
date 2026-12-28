@@ -44,8 +44,9 @@ _log = logging.getLogger(__name__)
 # Serialises the check-then-claim on the per-app ``fetch_states`` dict so
 # two near-simultaneous POSTs for the same entry can't both spawn a
 # fetch (the guard reads the state then writes "fetching" -- without the
-# lock that is a race across request threads + pool workers).
-_FETCH_LOCK = threading.Lock()
+# lock that is a race across request threads + pool workers). Reentrant,
+# since run_fetch writes its ``done`` status while holding it.
+_FETCH_LOCK = threading.RLock()
 
 
 def claim_fetch_slot(states: dict[str, dict[str, Any]], name: str) -> str | None:
@@ -399,7 +400,11 @@ def run_fetch(
     left, since its success marks the row fetched. The status is written
     only while ``states[name]`` still holds that claim, so a fetch whose
     entry was deleted, and perhaps added again under the same name, does
-    not write its status onto the new row.
+    not write its status onto the new row. ``run_fetch`` reports ``done``
+    only if the row, read after the fetch, holds the fetched sha, and
+    otherwise fails as if the row changed during the fetch. That includes
+    a fetch without a claim that marked the row with other bytes, as when
+    upstream changed between the two downloads.
     """
     guest = False
     with _FETCH_LOCK:
@@ -434,12 +439,7 @@ def run_fetch(
         if extra_progress is not None:
             extra_progress(payload)
 
-    try:
-        # Call via the module so a test that monkeypatches
-        # ``pixie.catalog._fetcher.fetch`` reaches this shared worker,
-        # which the API and the UI both call.
-        result = _fetcher.fetch(entry, store, progress=_report)
-    except FetchError as exc:
+    def _fail(exc: FetchError) -> None:
         if store.get_entry(name) is None:
             # The row was deleted but its status not yet dropped: the
             # delete routes drop the status after removing the row.
@@ -448,6 +448,14 @@ def run_fetch(
             _write({"state": "error", "started_at": started, "error": str(exc)})
         if log_emit is not None:
             log_emit(CATALOG_FETCH_FAILED, subject_kind="entry", subject_id=name, summary=str(exc))
+
+    try:
+        # Call via the module so a test that monkeypatches
+        # ``pixie.catalog._fetcher.fetch`` reaches this shared worker,
+        # which the API and the UI both call.
+        result = _fetcher.fetch(entry, store, progress=_report)
+    except FetchError as exc:
+        _fail(exc)
         raise
     except Exception as exc:
         _log.exception("catalog fetch for %r failed internally", name)
@@ -460,16 +468,29 @@ def run_fetch(
                 summary=f"internal: {exc}",
             )
         raise
-    _write({"state": "done", "started_at": started})
-    if log_emit is not None:
-        log_emit(
-            CATALOG_FETCH_DONE,
-            subject_kind="entry",
-            subject_id=name,
-            summary=f"{name}: {result.size_bytes} bytes, sha {result.content_sha256[:12]}",
-            details={"content_sha256": result.content_sha256, "size_bytes": result.size_bytes},
-        )
-    return result
+    with _FETCH_LOCK:
+        # An Import reset or a delete after mark_fetched leaves the row
+        # without these bytes. Checked, written and logged under the lock
+        # drop_fetch_state takes, so an Import that resets the row after
+        # the check drops ``done`` and logs its event after this one.
+        row = store.get_entry(name)
+        if row is not None and row.content_sha256 == result.content_sha256:
+            _write({"state": "done", "started_at": started})
+            if log_emit is not None:
+                log_emit(
+                    CATALOG_FETCH_DONE,
+                    subject_kind="entry",
+                    subject_id=name,
+                    summary=f"{name}: {result.size_bytes} bytes, sha {result.content_sha256[:12]}",
+                    details={
+                        "content_sha256": result.content_sha256,
+                        "size_bytes": result.size_bytes,
+                    },
+                )
+            return result
+    changed = FetchError(_fetcher._ROW_CHANGED.format(name=name))
+    _fail(changed)
+    raise changed
 
 
 @router.post("/catalog/entries/{name}/fetch", status_code=202)

@@ -58,6 +58,16 @@ operator-facing summary.
   downloaded and added again, for example with a corrected `src`, the
   new entry showed the old download's progress and then its error. The
   old download's status is now discarded.
+- **A download no longer reports done for an entry that changed as
+  the download finished.** When Import changed an entry's `src` or
+  format, or the entry's blob was deleted, just after the download
+  stored the bytes, the Catalog page showed done and the Events page
+  logged `catalog.fetch.done`, while the entry was not fetched. When the
+  entry itself was deleted, the Events page logged `catalog.fetch.done`.
+  The download now fails with "changed or removed during the fetch".
+- **Delete on the Images page clears the fetch status of the entries
+  that held the image.** The Catalog page kept showing done for an
+  entry whose image was deleted there.
 - **`pixie-lab purge --images` handles an image given without a tag.**
   For a deploy made with `--image ghcr.io/safl/pixie`, purge read the
   image as present when any tag of that repository was, then failed to
