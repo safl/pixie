@@ -339,14 +339,16 @@ def fetch(
         ):
             raise FetchError(_ROW_CHANGED.format(name=entry.name))
         if entry.format == "tar.gz":
-            manifest = store.artifact_path(entry.content_sha256, "manifest.json")
-            if manifest.is_file():
+            # Listed once, so a removal after a manifest.json check cannot
+            # return a result without the files; without them, download.
+            files = _list_artifact_files(store.artifact_dir(entry.content_sha256))
+            if "manifest.json" in files:
                 return FetchResult(
                     name=entry.name,
                     content_sha256=entry.content_sha256,
                     size_bytes=entry.size_bytes,
                     format=entry.format,
-                    artifact_files=_list_artifact_files(store.artifact_dir(entry.content_sha256)),
+                    artifact_files=files,
                 )
         else:
             blob = store.blob_path(entry.content_sha256)
@@ -454,8 +456,9 @@ _WHOLE_DISK_IMG_FORMATS = DECOMPRESSED_ON_FETCH | {"img"}
 _ROW_CHANGED = "{name}: the catalog row was changed or removed during the fetch; fetch again"
 _BUNDLE_REMOVED = "{name}: the unpacked netboot bundle was removed during the fetch; fetch again"
 
-# Held by remove_unused_artifacts and by _record_fetch, so a row is not
-# marked fetched with a bundle that a removal deleted.
+# Held by every removal of an artifact directory, by the commit in
+# _unpack_netboot_bundle and by _record_fetch, so a row is not marked
+# fetched with a bundle that a removal deleted.
 _ARTIFACTS_LOCK = threading.Lock()
 
 
@@ -471,11 +474,27 @@ def remove_unused_artifacts(store: CatalogStore, content_sha256: str) -> None:
             shutil.rmtree(store.artifact_dir(content_sha256), ignore_errors=True)
 
 
+def remove_artifacts_and_unfetch(store: CatalogStore, content_sha256: str) -> list[str]:
+    """Remove the unpacked netboot bundle for ``content_sha256``, if any,
+    and mark every row that holds the sha unfetched. Returns the names of
+    those rows. Under the lock :func:`_record_fetch` takes, so a fetch of
+    the same bundle for another row that unpacked before the removal is
+    either marked fetched before the rows are read, and then marked
+    unfetched here, or fails because ``manifest.json`` is gone."""
+    with _ARTIFACTS_LOCK:
+        shutil.rmtree(store.artifact_dir(content_sha256), ignore_errors=True)
+        names = [e.name for e in store.list_entries() if e.content_sha256 == content_sha256]
+        for name in names:
+            store.mark_unfetched(name)
+    return names
+
+
 def _record_fetch(store: CatalogStore, entry: CatalogEntry, sha256: str, size: int) -> None:
     """Record the fetched sha on ``entry``'s row, or raise when the row no
     longer has the ``src`` and ``format`` this fetch read. For a netboot
     bundle, also raise when the unpacked ``manifest.json`` is gone,
-    removed by an Import after the unpack. A disk image's
+    removed after the unpack by an Import, an entry delete or a blob
+    delete. A disk image's
     blob then stays on disk, listed on the Images page; a netboot
     bundle's artifact directory, which the Images page does not list, is
     removed unless another row holds its sha."""
@@ -665,10 +684,15 @@ def _unpack_netboot_bundle(tar_gz_path: Path, artifact_dir: Path) -> None:
         if not isinstance(manifest, dict):
             raise FetchError("netboot bundle manifest.json is not a JSON object")
 
-        # Commit: rename staging onto the final path.
-        if artifact_dir.exists():
-            shutil.rmtree(artifact_dir)
-        os.rename(staging, artifact_dir)
+        # Commit: rename staging onto the final path, under the lock the
+        # removals take. Keep a complete unpack another fetch of the same
+        # bytes committed meanwhile, since a machine may be reading it.
+        with _ARTIFACTS_LOCK:
+            if (artifact_dir / "manifest.json").exists():
+                shutil.rmtree(staging, ignore_errors=True)
+                return
+            shutil.rmtree(artifact_dir, ignore_errors=True)
+            os.rename(staging, artifact_dir)
     except Exception:
         if staging.exists():
             shutil.rmtree(staging, ignore_errors=True)
@@ -676,9 +700,12 @@ def _unpack_netboot_bundle(tar_gz_path: Path, artifact_dir: Path) -> None:
 
 
 def _list_artifact_files(artifact_dir: Path) -> list[str]:
-    if not artifact_dir.is_dir():
+    """The files in ``artifact_dir``; none when a concurrent removal
+    deleted the directory."""
+    try:
+        return sorted(p.name for p in artifact_dir.iterdir() if p.is_file())
+    except OSError:
         return []
-    return sorted(p.name for p in artifact_dir.iterdir() if p.is_file())
 
 
 # ------------------------------------------------------------------------
