@@ -8,6 +8,8 @@ password env.
 from __future__ import annotations
 
 import os
+import shutil
+import tempfile
 from collections.abc import Iterator
 
 import pytest
@@ -32,6 +34,26 @@ os.environ.setdefault("PIXIE_FETCH_RETRY_MAX_TIME", "5")
 # empty-catalog / count assertion would trip on. The seed feature has
 # its own test that flips this back on explicitly.
 os.environ.setdefault("PIXIE_SEED_CATALOG", "0")
+
+# Without PIXIE_DATA_DIR, ``_resolve_state_dir`` in pixie.web.main creates
+# a new /tmp/pixie-state-* directory for every app and nothing removes
+# it. This directory holds the state of the module-level app that
+# importing pixie.web.main builds; ``_data_dir`` gives each test its own.
+# ``pytest_unconfigure`` does not run when a signal kills pytest, so a
+# killed run leaves this directory behind.
+_IMPORT_DATA_DIR = tempfile.mkdtemp(prefix="pixie-test-data-")
+os.environ["PIXIE_DATA_DIR"] = _IMPORT_DATA_DIR
+
+
+def pytest_unconfigure(config: pytest.Config) -> None:
+    shutil.rmtree(_IMPORT_DATA_DIR, ignore_errors=True)
+
+
+@pytest.fixture(autouse=True)
+def _data_dir(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Point every app a test builds at a directory under pytest's
+    basetemp, which pytest removes after three later runs."""
+    monkeypatch.setenv("PIXIE_DATA_DIR", str(tmp_path_factory.mktemp("pixie-data")))
 
 
 @pytest.fixture
