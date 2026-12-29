@@ -86,6 +86,17 @@ operator-facing summary.
   fetched without the unpacked files. Two entries that fetched the same
   bundle at once could replace the unpacked files while a machine read
   them, or fail with an internal error.
+- **A disk image fetch no longer ends fetched without its image.** A
+  Delete on the Images page, or a Delete blob on the Catalog page, that
+  overlapped another entry's fetch of the same image could leave that
+  entry fetched with no image on disk. The fetch now fails with "the
+  disk image blob was removed during the fetch; fetch again".
+- **Two entries that fetch the same disk image at once no longer
+  truncate the extracted root partition.** Both fetches wrote one
+  `rootfs.raw.inflight`, so nbdboot could serve a truncated
+  `rootfs.raw`, and one of the fetches failed with an internal error.
+  Each fetch now copies the root partition to a file of its own, and
+  the first complete copy is kept.
 - **Delete on the Images page clears the fetch status of the entries
   that held the image.** The Catalog page kept showing done for an
   entry whose image was deleted there.
