@@ -202,9 +202,9 @@ def _resolve_default_boot_mode() -> str:
 def _resolve_state_dir() -> Path:
     """Where pixie writes state.db + blobs/ + artifacts/.
 
-    Falls back to a per-invocation tempdir when the default
-    ``/var/lib/pixie`` is not writable (test environments), so tests
-    don't have to set env-vars to construct the app.
+    Falls back to a new temporary directory when ``PIXIE_DATA_DIR`` is
+    unset or empty and ``/var/lib`` is not writable. Nothing removes
+    that directory.
     """
     override = os.environ.get(STATE_DIR_ENV, "").strip()
     if override:
