@@ -39,7 +39,7 @@ from starlette.middleware.sessions import SessionMiddleware
 
 import pixie
 from pixie.catalog import DEFAULT_CATALOG_URL, NOSI_CATALOG_URL
-from pixie.catalog._fetcher import remove_artifacts_and_unfetch, remove_unused_artifacts
+from pixie.catalog._fetcher import remove_files_and_unfetch, remove_unused_artifacts
 from pixie.catalog._routes import (
     claim_fetch_slot,
     drop_fetch_state,
@@ -1970,7 +1970,6 @@ def create_app() -> FastAPI:
         Refuses while anything still depends on it (machines / running
         export / overlays / the live-env selection); the usage count IS the refcount. Orphan blobs
         (no catalog entry) delete straight through."""
-        import shutil
 
         state = request.app.state
         image = _image_view_for(request, sha)
@@ -1985,16 +1984,11 @@ def create_app() -> FastAPI:
             if exp.content_sha256 == sha:
                 state.nbd_server.terminate(exp.name)
                 state.exports_store.delete(exp.name)
-        # Remove the whole sha dir (blob + rootfs.raw), not just ``blob``.
-        with contextlib_suppress(FileNotFoundError, OSError):
-            shutil.rmtree(store.blob_path(sha).parent)
-        # Clear the sha off every entry that pointed at it.
-        cleared = 0
-        for e in store.list_entries():
-            if e.content_sha256 == sha:
-                store.mark_unfetched(e.name)
-                drop_fetch_state(state.fetch_states, e.name)
-                cleared += 1
+        # Removes the whole sha dir (blob + rootfs.raw), not just ``blob``.
+        unfetched = remove_files_and_unfetch(store, sha)
+        for unfetched_name in unfetched:
+            drop_fetch_state(state.fetch_states, unfetched_name)
+        cleared = len(unfetched)
         events = getattr(state, "events_log", None)
         if events is not None:
             events.emit(
@@ -2715,7 +2709,6 @@ def create_app() -> FastAPI:
         live-env boot modes read the bytes, so those have to be removed
         or re-pointed first. For a netboot bundle the uses are those of
         the disk images it boots."""
-        import shutil
 
         state = request.app.state
         store = state.catalog_store
@@ -2735,9 +2728,7 @@ def create_app() -> FastAPI:
             if exp.content_sha256 == sha:
                 state.nbd_server.terminate(exp.name)
                 state.exports_store.delete(exp.name)
-        with contextlib_suppress(FileNotFoundError, OSError):
-            shutil.rmtree(store.blob_path(sha).parent)
-        unfetched = remove_artifacts_and_unfetch(store, sha)
+        unfetched = remove_files_and_unfetch(store, sha)
         for unfetched_name in unfetched:
             drop_fetch_state(state.fetch_states, unfetched_name)
         cleared = len(unfetched)

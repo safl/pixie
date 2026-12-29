@@ -122,14 +122,14 @@ def test_a_second_unpack_of_a_bundle_keeps_the_first_unpack(
     assert sorted(p.name for p in target.parent.iterdir()) == [_SHA]
 
 
-def test_an_unpack_commits_while_no_removal_holds_the_artifacts_lock(tmp_path: Path) -> None:
+def test_an_unpack_commits_while_no_removal_holds_the_files_lock(tmp_path: Path) -> None:
     store = CatalogStore(tmp_path)
     tar_gz = tmp_path / "bundle.tar.gz"
     tar_gz.write_bytes(_PAYLOAD)
     target = store.artifact_dir(_SHA)
     unpacker = threading.Thread(target=_fetcher._unpack_netboot_bundle, args=(tar_gz, target))
 
-    with _fetcher._ARTIFACTS_LOCK:
+    with _fetcher._FILES_LOCK:
         unpacker.start()
         unpacker.join(0.5)
         blocked = unpacker.is_alive() and not (target / "manifest.json").exists()

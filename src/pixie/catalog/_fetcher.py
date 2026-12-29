@@ -22,6 +22,7 @@ import json
 import logging
 import lzma
 import os
+import secrets
 import shutil
 import subprocess
 import tarfile
@@ -399,18 +400,11 @@ def fetch(
                 size,
                 sha256[:12],
             )
-            blob_dir = store.blob_path(sha256).parent
-            blob_dir.mkdir(parents=True, exist_ok=True)
-            blob_path = store.blob_path(sha256)
-            os.replace(tmp_path, blob_path)
+            blob_path = _commit_blob(store, tmp_path, sha256)
             tmp_path = blob_path
             artifacts = []
         else:
-            blob_dir = store.blob_path(sha256).parent
-            blob_dir.mkdir(parents=True, exist_ok=True)
-            blob_path = store.blob_path(sha256)
-            # Atomic: rename within same filesystem.
-            os.replace(tmp_path, blob_path)
+            blob_path = _commit_blob(store, tmp_path, sha256)
             tmp_path = blob_path  # so the finally-cleanup no-ops
             artifacts = []
     finally:
@@ -455,11 +449,22 @@ _WHOLE_DISK_IMG_FORMATS = DECOMPRESSED_ON_FETCH | {"img"}
 
 _ROW_CHANGED = "{name}: the catalog row was changed or removed during the fetch; fetch again"
 _BUNDLE_REMOVED = "{name}: the unpacked netboot bundle was removed during the fetch; fetch again"
+_BLOB_REMOVED = "{name}: the disk image blob was removed during the fetch; fetch again"
 
-# Held by every removal of an artifact directory, by the commit in
-# _unpack_netboot_bundle and by _record_fetch, so a row is not marked
-# fetched with a bundle that a removal deleted.
-_ARTIFACTS_LOCK = threading.Lock()
+# Held by every removal of a blob or artifact directory, by the commits
+# in _commit_blob and _unpack_netboot_bundle and by _record_fetch, so a
+# row is not marked fetched with files that a removal deleted.
+_FILES_LOCK = threading.Lock()
+
+
+def _commit_blob(store: CatalogStore, tmp_path: Path, sha256: str) -> Path:
+    """Rename the downloaded ``tmp_path`` onto ``blobs/<sha256>/blob`` and
+    return that path."""
+    blob_path = store.blob_path(sha256)
+    with _FILES_LOCK:
+        blob_path.parent.mkdir(parents=True, exist_ok=True)
+        os.replace(tmp_path, blob_path)
+    return blob_path
 
 
 def remove_unused_artifacts(store: CatalogStore, content_sha256: str) -> None:
@@ -469,19 +474,21 @@ def remove_unused_artifacts(store: CatalogStore, content_sha256: str) -> None:
     holds. An empty sha, an unfetched row's, names no bundle."""
     if not content_sha256:
         return
-    with _ARTIFACTS_LOCK:
+    with _FILES_LOCK:
         if content_sha256 not in store.content_shas_in_use():
             shutil.rmtree(store.artifact_dir(content_sha256), ignore_errors=True)
 
 
-def remove_artifacts_and_unfetch(store: CatalogStore, content_sha256: str) -> list[str]:
-    """Remove the unpacked netboot bundle for ``content_sha256``, if any,
-    and mark every row that holds the sha unfetched. Returns the names of
-    those rows. Under the lock :func:`_record_fetch` takes, so a fetch of
-    the same bundle for another row that unpacked before the removal is
-    either marked fetched before the rows are read, and then marked
-    unfetched here, or fails because ``manifest.json`` is gone."""
-    with _ARTIFACTS_LOCK:
+def remove_files_and_unfetch(store: CatalogStore, content_sha256: str) -> list[str]:
+    """Remove the blob directory and the unpacked netboot bundle for
+    ``content_sha256``, if any, and mark every row that holds the sha
+    unfetched. Returns the names of those rows. Under the lock
+    :func:`_record_fetch` takes, so a fetch of the same bytes for another
+    row that committed its files before the removal is either marked
+    fetched before the rows are read, and then marked unfetched here, or
+    fails because its files are gone."""
+    with _FILES_LOCK:
+        shutil.rmtree(store.blob_path(content_sha256).parent, ignore_errors=True)
         shutil.rmtree(store.artifact_dir(content_sha256), ignore_errors=True)
         names = [e.name for e in store.list_entries() if e.content_sha256 == content_sha256]
         for name in names:
@@ -491,16 +498,20 @@ def remove_artifacts_and_unfetch(store: CatalogStore, content_sha256: str) -> li
 
 def _record_fetch(store: CatalogStore, entry: CatalogEntry, sha256: str, size: int) -> None:
     """Record the fetched sha on ``entry``'s row, or raise when the row no
-    longer has the ``src`` and ``format`` this fetch read. For a netboot
-    bundle, also raise when the unpacked ``manifest.json`` is gone,
-    removed after the unpack by an Import, an entry delete or a blob
-    delete. A disk image's
-    blob then stays on disk, listed on the Images page; a netboot
-    bundle's artifact directory, which the Images page does not list, is
-    removed unless another row holds its sha."""
-    with _ARTIFACTS_LOCK:
-        if entry.format == "tar.gz" and not store.artifact_path(sha256, "manifest.json").is_file():
-            raise FetchError(_BUNDLE_REMOVED.format(name=entry.name))
+    longer has the ``src`` and ``format`` this fetch read. Also raise when
+    the files this fetch committed are gone: a netboot bundle's
+    ``manifest.json``, removed by an Import, an entry delete or a blob
+    delete, or a disk image's blob, removed by a blob delete or an Images
+    page Delete. When the row changed, a disk image's blob stays on disk,
+    listed on the Images page; a netboot bundle's artifact directory,
+    which the Images page does not list, is removed unless another row
+    holds its sha."""
+    with _FILES_LOCK:
+        if entry.format == "tar.gz":
+            if not store.artifact_path(sha256, "manifest.json").is_file():
+                raise FetchError(_BUNDLE_REMOVED.format(name=entry.name))
+        elif not store.blob_path(sha256).is_file():
+            raise FetchError(_BLOB_REMOVED.format(name=entry.name))
         if store.mark_fetched(
             entry.name, content_sha256=sha256, size_bytes=size, src=entry.src, fmt=entry.format
         ):
@@ -535,15 +546,29 @@ def _extract_rootfs_if_partitioned(
     ephemeral / persist serve paths fall back to using the blob
     directly. Loud on other IO
     errors so the operator sees a truncated-extract in the log
-    rather than a silent regression at boot time."""
+    rather than a silent regression at boot time.
+
+    The copy goes to a name of its own, so two fetches of the same bytes
+    do not write one file, and is renamed to ``rootfs.raw`` under
+    _FILES_LOCK, keeping a ``rootfs.raw`` another fetch renamed first.
+    Raises :class:`FetchError` when a removal deleted the blob or the
+    copy during the extract."""
     rootfs = blob_path.parent / "rootfs.raw"
     if rootfs.is_file():
         return  # idempotent; a prior fetch already produced it
     if progress is not None:
         progress({"phase": "extracting-rootfs"})
+    copy = blob_path.parent / f"rootfs.raw.{secrets.token_hex(8)}"
+    inflight = copy.with_name(copy.name + ".inflight")
+    removed = FetchError(_BLOB_REMOVED.format(name=entry.name))
     try:
         part_num = root_partition_number(blob_path)
-        info = extract_partition(blob_path, rootfs, partition_number=part_num)
+        info = extract_partition(blob_path, copy, partition_number=part_num)
+        with _FILES_LOCK:
+            if not (blob_path.is_file() and copy.is_file()):
+                raise removed
+            if not rootfs.is_file():
+                os.replace(copy, rootfs)
     except PartitionNotFound as exc:
         _log.info(
             "fetch %r: skipping rootfs extract (%s); ephemeral / persist will serve the whole blob",
@@ -551,6 +576,21 @@ def _extract_rootfs_if_partitioned(
             exc,
         )
         return
+    except FileNotFoundError as exc:
+        # The extract opens the blob and its own copy; a removal deleted
+        # one of them, and another fetch may have committed the blob again.
+        if exc.filename is not None and Path(exc.filename).parent == blob_path.parent:
+            raise removed from exc
+        raise
+    finally:
+        with _FILES_LOCK:
+            copy.unlink(missing_ok=True)
+            inflight.unlink(missing_ok=True)
+            if not blob_path.exists():
+                # An extract that wrote into the directory while a removal
+                # deleted it can leave the directory without the blob.
+                with contextlib.suppress(OSError):
+                    blob_path.parent.rmdir()
     _log.info(
         "fetch %r: extracted partition %d (%d bytes at offset %d) -> %s",
         entry.name,
@@ -687,7 +727,7 @@ def _unpack_netboot_bundle(tar_gz_path: Path, artifact_dir: Path) -> None:
         # Commit: rename staging onto the final path, under the lock the
         # removals take. Keep a complete unpack another fetch of the same
         # bytes committed meanwhile, since a machine may be reading it.
-        with _ARTIFACTS_LOCK:
+        with _FILES_LOCK:
             if (artifact_dir / "manifest.json").exists():
                 shutil.rmtree(staging, ignore_errors=True)
                 return
@@ -756,10 +796,7 @@ def stream_bytes_to_blob(
             _unpack_netboot_bundle(tmp_path, artifact_dir)
             artifacts = _list_artifact_files(artifact_dir)
         else:
-            blob_dir = store.blob_path(sha256).parent
-            blob_dir.mkdir(parents=True, exist_ok=True)
-            os.replace(tmp_path, store.blob_path(sha256))
-            tmp_path = store.blob_path(sha256)
+            tmp_path = _commit_blob(store, tmp_path, sha256)
             artifacts = []
     finally:
         if entry.format == "tar.gz" and tmp_path.exists():
