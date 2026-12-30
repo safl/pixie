@@ -1,0 +1,145 @@
+name: publish-release
+
+# A push to main whose head commit is "ver: bump to vX.Y.Z" releases pixie
+# from the artifacts of the cicd run of the release pull request: it tags
+# main, creates the GitHub Release with the media, uploads the wheel and
+# sdist to PyPI, and pushes the container image to ghcr. That run ran every
+# job, as a release pull request does, so neither main nor the tag runs the
+# verification again. Any other push does nothing here.
+#
+# The check action releases only when the pull request's head has the tree
+# that main now has. The ready action in cicd.yaml fails a release pull
+# request that is behind main, and the plan job of a merge queue run fails
+# one whose tree no passing pull request run tested with every job.
+#
+# The artifacts of a pull request run expire after 14 days (cicd.yaml), so
+# a release pull request must land within 14 days of its last run.
+#
+# PyPI trusted publishing must name this workflow: on pypi.org, the
+# pixie-lab publisher is owner refenv, repository pixie, workflow
+# publish-release.yml, environment pypi.
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    name: Tag and create the GitHub Release
+    if: "startsWith(github.event.head_commit.message, 'ver: bump to v')"
+    # Queued, never cancelled: a release cut off halfway could leave a tag
+    # without its release. GitHub keeps one pending job per group, so a push
+    # that releases nothing gets a group of its own rather than replace a
+    # pending release.
+    concurrency:
+      group: >-
+        ${{ startsWith(github.event.head_commit.message, 'ver: bump to v')
+        && 'publish-release' || format('publish-release-{0}', github.run_id) }}
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: write
+      pull-requests: read
+    outputs:
+      run: ${{ fromJSON(steps.check.outputs.runs || '{}')['cicd.yaml'] }}
+      version: ${{ steps.check.outputs.version }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v6
+      # long-result passes only when every long job passed, and ci-result
+      # only when every job that the run planned passed.
+      - id: check
+        name: Find the cicd run of the merged pull request on this tree
+        uses: refenv/gha-project-auto-release/check@v1
+        with:
+          version-file: pyproject.toml
+          version-pattern: '^version = "([^"]+)"$'
+          changelog: ""
+          workflows: cicd.yaml
+          jobs: |
+            cicd.yaml: ci-result
+            cicd.yaml: long-result
+      # check@v1 matches the run by its head commit, and a pull request run
+      # tests the pull request merged into its base; the tested-tree
+      # artifact that cicd.yaml's plan job uploads names that tree.
+      - name: Check that the run tested this tree
+        env:
+          RUN: ${{ fromJSON(steps.check.outputs.runs || '{}')['cicd.yaml'] }}
+        run: python3 .github/scripts/ci_plan.py tested "$RUN" "$(git rev-parse 'HEAD^{tree}')"
+      - name: Write the release notes
+        env:
+          VERSION: ${{ steps.check.outputs.version }}
+        run: python3 .github/scripts/release_notes.py "$VERSION" > "$RUNNER_TEMP/notes.md"
+      - name: Collect the media from the pull request's run
+        env:
+          RUN: ${{ fromJSON(steps.check.outputs.runs || '{}')['cicd.yaml'] }}
+        run: |
+          set -eu
+          gh run download "$RUN" --repo "$REPO" --name pixie-usbboot-pc-x86_64 --dir assets
+          gh run download "$RUN" --repo "$REPO" --name pixie-live-env-image-x86_64 --dir assets
+          # DEFAULT_CATALOG_URL (.../releases/latest/download/catalog.toml)
+          # resolves to this asset.
+          cp src/pixie/catalog/catalog.toml assets/catalog.toml
+          ls -la assets
+      - uses: refenv/gha-project-auto-release/release@v1
+        with:
+          version: ${{ steps.check.outputs.version }}
+          notes-file: ${{ runner.temp }}/notes.md
+          assets: assets/*
+
+  # Re-run alone when it fails; the release exists already.
+  publish-pypi:
+    name: Publish to PyPI
+    needs: release
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/pixie-lab
+    permissions:
+      actions: read
+      id-token: write
+    steps:
+      - name: Download the wheel and sdist from the pull request's run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: ${{ needs.release.outputs.run }}
+        run: gh run download "$RUN" --repo "${{ github.repository }}" --name dist --dir dist
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          # A re-run after a partial upload succeeds for the files that are
+          # on PyPI already.
+          skip-existing: true
+
+  # Re-run alone when it fails; the release exists already.
+  publish-container:
+    name: Publish container image to ghcr
+    needs: release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v6
+      - uses: ./.github/actions/podman-registry-mirror
+      - name: Log in to ghcr.io
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" \
+            | podman login ghcr.io -u "${{ github.actor }}" --password-stdin
+      - name: Build and push the image
+        env:
+          VERSION: ${{ needs.release.outputs.version }}
+        run: |
+          set -eu
+          IMAGE=ghcr.io/${{ github.repository_owner }}/pixie
+          podman build \
+            --build-arg PIXIE_VERSION="$VERSION" \
+            -t "$IMAGE:$VERSION" \
+            -t "$IMAGE:latest" \
+            -f Containerfile .
+          podman push "$IMAGE:$VERSION"
+          podman push "$IMAGE:latest"

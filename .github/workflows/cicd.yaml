@@ -4,13 +4,18 @@ name: cicd
 # jobs a run executes. The fast group (test, integration, build-container,
 # build-wheel) runs on every pull request. The long group (build-media,
 # build-live-env-image, the test-pxe* chain tests, verify-usbboot) runs in
-# the merge queue, on v* tags, on manual dispatch, and on a pull request
-# with the ``gate:now`` label. Adding the label starts no run: push to the
+# the merge queue, on manual dispatch, on a pull request with the
+# ``gate:now`` label, and on a release pull request, whose last commit is
+# ``ver: bump to vX.Y.Z``. Adding the label starts no run: push to the
 # branch, or re-run the workflow when main has not moved since the last
 # run (a re-run tests the same merge commit). A merge queue run skips a
 # group that a passing pull request run already ran on the same tree.
 # ``ci-result`` is the one check that main's ruleset requires; it reports
 # on pull requests and in the merge queue.
+#
+# Releases: publish-release.yml tags main and publishes when a release
+# pull request lands, from the artifacts of that pull request's run. This
+# workflow builds those artifacts and publishes nothing.
 #
 # Jobs:
 #   * ``test``: fast unit tests on the Python matrix.
@@ -25,42 +30,15 @@ name: cicd
 #   * ``verify-usbboot``: structurally verify the usbboot-pc .iso
 #     (hybrid ISO + El Torito BIOS & UEFI entries + sha256), then boot
 #     it via a real Ventoy stick in QEMU and assert the pixie live env
-#     comes up. Gates the publish jobs so a broken / non-Ventoy .iso
-#     never ships.
+#     comes up, so a broken / non-Ventoy .iso is never released.
 #   * ``build-wheel``: sdist + wheel for PyPI. Runs with the fast group
-#     so the packaging story is exercised regardless of tag state.
-#   * ``publish-pypi``: trusted publishing of the wheel + sdist,
-#     fires ONLY on ``v*`` tag pushes. PyPI is for life -- a published
-#     version cannot be re-uploaded -- so the job gates on every
-#     prior job (test + integration + build-container + build-wheel
-#     + build-media + every PXE chain test) succeeding first.
-#   * ``publish-container``: build + push the appliance image to
-#     ghcr.io/<owner>/pixie (``:<version>`` + ``:latest``), v* tags
-#     only. Before this the image was smoke-built and thrown away, so
-#     the documented ghcr image was never populated by CI.
-#   * ``publish-release``: create the GitHub Release for the tag and
-#     attach the media -- the pixie-live-env nbdboot image + the
-#     usbboot-pc bootable .iso + checksums. These used to live only as
-#     ephemeral, login-gated workflow artifacts.
-#
-# First publish (claiming the pixie-lab name) requires a one-time
-# PyPI setup: register a Pending Publisher on https://pypi.org
-# targeting:
-#   PyPI Project Name:  pixie-lab
-#   Owner:              safl
-#   Repository:         pixie
-#   Workflow filename:  cicd.yaml
-#   Environment name:   pypi
-# Then push a ``v*`` tag (e.g. ``v0.1.0``) and publish-pypi claims
-# and uploads the release.
+#     so the packaging story is exercised on every pull request.
 
 on:
   pull_request:
   # The merge queue run is on the commit that becomes main, so a push to
   # main would run the same tree a second time.
   merge_group:
-  push:
-    tags: ["v*"]
   workflow_dispatch:
 
 env:
@@ -84,12 +62,32 @@ jobs:
       long: ${{ steps.plan.outputs.long }}
     steps:
       - uses: actions/checkout@v6
+        with:
+          # The ready action checks that the branch has every commit of main.
+          fetch-depth: 0
+      # A release pull request fails here when its bump is incomplete or the
+      # branch is behind main, since publish-release.yml releases only from
+      # a run on the tree that main gets.
+      - id: ready
+        if: github.event_name == 'pull_request'
+        uses: refenv/gha-project-auto-release/ready@v1
+        with:
+          version-file: pyproject.toml
+          version-pattern: '^version = "([^"]+)"$'
+          changelog: ""
+      - name: Check the release notes and uv.lock
+        if: steps.ready.outputs.release == 'true'
+        env:
+          VERSION: ${{ steps.ready.outputs.version }}
+        run: python3 .github/scripts/release_notes.py "$VERSION" > /dev/null
       - id: plan
         env:
           GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           MERGE_GROUP_HEAD_REF: ${{ github.event.merge_group.head_ref }}
           MERGE_GROUP_HEAD_SHA: ${{ github.event.merge_group.head_sha }}
+          MERGE_GROUP_HEAD_MESSAGE: ${{ github.event.merge_group.head_commit.message }}
+          RELEASE_VERSION: ${{ steps.ready.outputs.version }}
         run: python3 .github/scripts/ci_plan.py plan
       # A pull request run checks out the pull request merged into its base
       # (refs/pull/N/merge). The artifact's name records the tree of that
@@ -539,9 +537,9 @@ jobs:
     # sha256), then boots it via a real Ventoy stick in QEMU and asserts
     # the pixie live env comes up: pixie-usb-grow skips (no PIXIE_IMGS
     # under a loop-mounted ISO), pixie-images-discover bind-mounts the
-    # operator drop, pixie-on-tty1 renders the CLI wizard. Gates the
-    # release -- a broken / non-bootable / non-Ventoy-compatible ISO
-    # must not ship.
+    # operator drop, pixie-on-tty1 renders the CLI wizard. long-result
+    # requires it, and publish-release.yml requires long-result, so a
+    # broken / non-bootable / non-Ventoy-compatible ISO is never released.
     needs: [plan, build-media]
     if: ${{ !failure() && !cancelled() && needs.plan.outputs.long == 'true' }}
     runs-on: ubuntu-latest
@@ -667,160 +665,3 @@ jobs:
           LONG: ${{ needs.plan.outputs.long == 'true' && '--require long-result' || '' }}
         # FAST and LONG are unquoted so that each splits into arguments.
         run: python3 .github/scripts/ci_plan.py result --require plan $FAST $LONG
-
-  publish-pypi:
-    name: Publish to PyPI
-    # Strictly last: gates on every prior job (test, integration,
-    # build-container, build-wheel, build-media, every PXE chain
-    # test) succeeding first. PyPI is for life; a version can never
-    # be re-uploaded, so we only ship once the whole release
-    # pipeline has gone through cleanly.
-    needs:
-      - test
-      - integration
-      - build-container
-      - build-wheel
-      - build-media
-      - build-live-env-image
-      - test-pxe
-      - test-pxe-nbdboot
-      - test-pxe-live-env-modes
-      - verify-usbboot
-    runs-on: ubuntu-latest
-    if: startsWith(github.ref, 'refs/tags/v')
-    environment:
-      name: pypi
-      url: https://pypi.org/p/pixie-lab
-    permissions:
-      id-token: write
-    steps:
-      - uses: actions/download-artifact@v8
-        with:
-          name: dist
-          path: dist/
-      - uses: pypa/gh-action-pypi-publish@release/v1
-        with:
-          # Idempotent on retries -- if the version is already on PyPI
-          # (a previous half-failed run uploaded the wheel and a
-          # later job is retrying), succeed silently rather than
-          # fail.
-          skip-existing: true
-
-  publish-container:
-    name: Publish container image to ghcr
-    # Build + push the appliance image to ghcr.io/<owner>/pixie on a
-    # v* tag: ``:<version>`` (the tag minus its leading ``v``) plus
-    # ``:latest``. This is the image the compose deploy runs; before
-    # this the ``build-container`` job only smoke-built it and threw it
-    # away, so ghcr.io/safl/pixie was never populated by CI. Gated on
-    # the whole pipeline like publish-pypi -- never ship an image the
-    # boot-chain tests did not pass against.
-    needs:
-      - test
-      - integration
-      - build-container
-      - build-wheel
-      - build-media
-      - build-live-env-image
-      - test-pxe
-      - test-pxe-nbdboot
-      - test-pxe-live-env-modes
-      - verify-usbboot
-    runs-on: ubuntu-latest
-    if: startsWith(github.ref, 'refs/tags/v')
-    permissions:
-      contents: read
-      packages: write
-    steps:
-      - uses: actions/checkout@v6
-      - uses: ./.github/actions/podman-registry-mirror
-      - name: Log in to ghcr.io
-        run: |
-          echo "${{ secrets.GITHUB_TOKEN }}" \
-            | podman login ghcr.io -u "${{ github.actor }}" --password-stdin
-      - name: Build + push image
-        run: |
-          set -eu
-          IMAGE=ghcr.io/${{ github.repository_owner }}/pixie
-          VERSION=${GITHUB_REF_NAME#v}
-          podman build \
-            --build-arg PIXIE_VERSION="$VERSION" \
-            -t "$IMAGE:$VERSION" \
-            -t "$IMAGE:latest" \
-            -f Containerfile .
-          podman push "$IMAGE:$VERSION"
-          podman push "$IMAGE:latest"
-
-  publish-release:
-    name: Publish GitHub Release (media assets)
-    # Attach the media CI already builds -- the pixie-live-env nbdboot
-    # image and the usbboot-pc bootable .iso -- to a GitHub Release on
-    # v* tags. Before this they only existed as ephemeral, login-gated
-    # workflow artifacts, so an operator had no released live-env or
-    # USB image to download. Same
-    # full-pipeline gate as the other publish jobs.
-    needs:
-      - test
-      - integration
-      - build-container
-      - build-wheel
-      - build-media
-      - build-live-env-image
-      - test-pxe
-      - test-pxe-nbdboot
-      - test-pxe-live-env-modes
-      - verify-usbboot
-    runs-on: ubuntu-latest
-    if: startsWith(github.ref, 'refs/tags/v')
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@v6
-      - name: Download media artifacts
-        uses: actions/download-artifact@v8
-        with:
-          # build-media uploads the usbboot-pc .iso under this shape.
-          pattern: pixie-*-pc-x86_64
-          merge-multiple: true
-          path: release-assets
-      - name: Download pixie-live-env image
-        # The nbdboot live-env image (arch-headless + injected pixie CLI
-        # / service): the gzipped disk image + its .sha256, the
-        # .content-sha256 sidecar (the value an operator sets
-        # PIXIE_LIVE_ENV_IMAGE_SHA to), and the catalog fragment.
-        uses: actions/download-artifact@v8
-        with:
-          name: pixie-live-env-image-x86_64
-          path: release-assets
-      - name: List release assets
-        run: ls -la release-assets
-      - name: Stage curated catalog
-        # Ship the curated catalog (the nosi subset + the pixie-live-env
-        # image) so DEFAULT_CATALOG_URL
-        # (.../releases/latest/download/catalog.toml) resolves and
-        # pixie's Import + live-env TUI default work.
-        run: |
-          set -eu
-          cp src/pixie/catalog/catalog.toml release-assets/catalog.toml
-          ls -la release-assets
-      - name: Create / update GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          files: release-assets/*
-          # Fail loud if the glob matched nothing -- a release with no
-          # media is the bug this job exists to prevent.
-          fail_on_unmatched_files: true
-          generate_release_notes: true
-          body: |
-            ## Distribution
-
-            - Container image: `ghcr.io/${{ github.repository_owner }}/pixie:latest` and the matching version tag (this tag without the leading `v`).
-            - Python CLI: `uv tool install pixie-lab` (or `pip install pixie-lab`).
-
-            ## Media assets attached here
-
-            - `pixie-live-env-x86_64.img.gz` — the **nbdboot** live-env image: the nosi `arch-headless` base disk image with the pixie CLI + `pixie-on-tty1` service injected. Fetch it from the **Catalog** tab (it seeds into a fresh catalog), then set `PIXIE_LIVE_ENV_IMAGE_SHA` to select it for the `pixie-flash-once` / `pixie-flash-always` / `pixie-inventory` / `pixie-tui` boot modes so they nbdboot this image ephemerally.
-            - `pixie-live-env-x86_64.content-sha256` — the raw-image sha256 to set `PIXIE_LIVE_ENV_IMAGE_SHA` to (identical to the `content_sha256` pixie assigns after fetching the `pixie-live-env` catalog entry).
-            - `pixie-live-env-catalog.toml` — the catalog fragment (the `pixie-live-env` disk image + its arch-headless netboot bundle) with `content_sha256` filled in; the shipped `catalog.toml` also lists these entries.
-            - `pixie-usbboot-pc-x86_64-*.iso` — bootable USB / ISO media for ad-hoc flash-install of images (uncompressed; `dd` / Etcher / Ventoy ready).
-            - `*.sha256` — checksums for the above.
