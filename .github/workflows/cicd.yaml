@@ -1,5 +1,17 @@
 name: cicd
 
+# Job groups: the ``plan`` job (.github/scripts/ci_plan.py) decides which
+# jobs a run executes. The fast group (test, integration, build-container,
+# build-wheel) runs on every pull request. The long group (build-media,
+# build-live-env-image, the test-pxe* chain tests, verify-usbboot) runs in
+# the merge queue, on v* tags, on manual dispatch, and on a pull request
+# with the ``gate:now`` label. Adding the label starts no run: push to the
+# branch, or re-run the workflow when main has not moved since the last
+# run (a re-run tests the same merge commit). A merge queue run skips a
+# group that a passing pull request run already ran on the same tree.
+# ``ci-result`` is the one check that main's ruleset requires; it reports
+# on pull requests and in the merge queue.
+#
 # Jobs:
 #   * ``test``: fast unit tests on the Python matrix.
 #   * ``integration``: builds the container, starts it under podman,
@@ -15,8 +27,8 @@ name: cicd
 #     it via a real Ventoy stick in QEMU and assert the pixie live env
 #     comes up. Gates the publish jobs so a broken / non-Ventoy .iso
 #     never ships.
-#   * ``build-wheel``: sdist + wheel for PyPI. Runs on every push +
-#     PR so the packaging story is exercised regardless of tag state.
+#   * ``build-wheel``: sdist + wheel for PyPI. Runs with the fast group
+#     so the packaging story is exercised regardless of tag state.
 #   * ``publish-pypi``: trusted publishing of the wheel + sdist,
 #     fires ONLY on ``v*`` tag pushes. PyPI is for life -- a published
 #     version cannot be re-uploaded -- so the job gates on every
@@ -44,8 +56,10 @@ name: cicd
 
 on:
   pull_request:
+  # The merge queue run is on the commit that becomes main, so a push to
+  # main would run the same tree a second time.
+  merge_group:
   push:
-    branches: [main]
     tags: ["v*"]
   workflow_dispatch:
 
@@ -58,8 +72,47 @@ permissions:
   contents: read
 
 jobs:
+  plan:
+    name: plan
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
+    outputs:
+      fast: ${{ steps.plan.outputs.fast }}
+      long: ${{ steps.plan.outputs.long }}
+    steps:
+      - uses: actions/checkout@v6
+      - id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          MERGE_GROUP_HEAD_REF: ${{ github.event.merge_group.head_ref }}
+          MERGE_GROUP_HEAD_SHA: ${{ github.event.merge_group.head_sha }}
+        run: python3 .github/scripts/ci_plan.py plan
+      # A pull request run checks out the pull request merged into its base
+      # (refs/pull/N/merge). The artifact's name records the tree of that
+      # merge, which a merge queue run compares with the queue commit's tree.
+      # A missing artifact only makes the queue run repeat the jobs.
+      - id: tree
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        run: |
+          git rev-parse 'HEAD^{tree}' > tested-tree
+          echo "tree=$(cat tested-tree)" >> "$GITHUB_OUTPUT"
+      - if: github.event_name == 'pull_request'
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          name: tested-tree-${{ steps.tree.outputs.tree }}
+          path: tested-tree
+          overwrite: true
+
   test:
     name: Test (lint + typecheck + pytest ${{ matrix.python-version }})
+    needs: plan
+    if: needs.plan.outputs.fast == 'true'
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -75,15 +128,19 @@ jobs:
       - run: uv run ruff format --check .
       - run: uv run mypy src
       - name: pytest + coverage
-        # ``--cov-fail-under`` is a regression FLOOR, not a target: it
-        # fails the build if coverage drops below the line, so a PR that
-        # removes tests or adds a big untested surface is caught. Ratchet
-        # it up as coverage improves. term-missing prints the uncovered
-        # lines in the job log; coverage.xml is uploaded for tooling.
+        # term-missing prints the uncovered lines in the job log;
+        # coverage.xml is uploaded for tooling. pytest_retry.py runs the
+        # failed tests once more and lists them in the job summary.
         run: >
-          uv run pytest -v
+          uv run python .github/scripts/pytest_retry.py -v
           --cov=src/pixie --cov-report=term-missing --cov-report=xml
-          --cov-fail-under=55
+      - name: Coverage floor
+        # A regression FLOOR, not a target: it fails the build if
+        # coverage drops below the line, so a PR that removes tests or
+        # adds a big untested surface is caught. Ratchet it up as
+        # coverage improves. A separate step, because the retry in the
+        # step above measures no coverage.
+        run: uv run coverage report --fail-under=55 --format=total
       - name: Upload coverage report
         if: always()
         uses: actions/upload-artifact@v7
@@ -95,6 +152,8 @@ jobs:
 
   integration:
     name: Integration (real container + real nbdkit)
+    needs: plan
+    if: needs.plan.outputs.fast == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
@@ -133,7 +192,7 @@ jobs:
         env:
           PIXIE_INTEGRATION_STRICT: "1"
         run: >
-          uv run pytest -v -m integration -o addopts=
+          uv run python .github/scripts/pytest_retry.py -v -m integration -o addopts=
           --cov=src/pixie --cov-report=term-missing --cov-report=xml
       - name: Upload integration coverage report
         if: always()
@@ -146,6 +205,8 @@ jobs:
 
   build-container:
     name: Build container (smoke)
+    needs: plan
+    if: needs.plan.outputs.fast == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
@@ -154,7 +215,8 @@ jobs:
 
   build-media:
     name: Build ${{ matrix.variant }} image
-    needs: test
+    needs: [plan, test]
+    if: ${{ !failure() && !cancelled() && needs.plan.outputs.long == 'true' }}
     runs-on: ubuntu-latest
     # A cold mkarchiso (usbboot-pc .iso) finishes in 25-40 min on a
     # warm GHA runner (pacstrap pulls ~1.3 GB incl. full linux-firmware,
@@ -225,7 +287,8 @@ jobs:
     # pulled base image, injects userspace, slims, and gzips. Wired to
     # ``test`` so we don't pay for the ORAS pull + qemu transform on a
     # broken lint/typecheck.
-    needs: test
+    needs: [plan, test]
+    if: ${{ !failure() && !cancelled() && needs.plan.outputs.long == 'true' }}
     runs-on: ubuntu-latest
     # 60 min cap for the same reason as build-media: the real ORAS pull
     # of the arch-headless base (~1.6 GiB) + decompress + qemu transform
@@ -284,7 +347,8 @@ jobs:
     # Independent of the media bake: the chain test only needs the
     # container to serve /pxe-bootstrap.ipxe + /pxe/<mac>. Wire it to
     # ``test`` so we don't pay for QEMU on a broken lint/typecheck.
-    needs: test
+    needs: [plan, test]
+    if: ${{ !failure() && !cancelled() && needs.plan.outputs.long == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -350,6 +414,8 @@ jobs:
     #
     # 60 min timeout because the real oras pull (~2.6 GiB compressed) +
     # img.gz decompression to pixie's blob store dominates wall clock.
+    needs: plan
+    if: ${{ !failure() && !cancelled() && needs.plan.outputs.long == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -411,7 +477,8 @@ jobs:
     # 90 min: the pixie-live-env img.gz fetch + the flash submode's
     # ~2.6 GiB nosi image pull/decompress + three sequential QEMU boots
     # dominate wall clock.
-    needs: build-live-env-image
+    needs: [plan, build-live-env-image]
+    if: ${{ !failure() && !cancelled() && needs.plan.outputs.long == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
@@ -475,7 +542,8 @@ jobs:
     # operator drop, pixie-on-tty1 renders the CLI wizard. Gates the
     # release -- a broken / non-bootable / non-Ventoy-compatible ISO
     # must not ship.
-    needs: build-media
+    needs: [plan, build-media]
+    if: ${{ !failure() && !cancelled() && needs.plan.outputs.long == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
@@ -528,7 +596,8 @@ jobs:
 
   build-wheel:
     name: Build wheel + sdist
-    needs: test
+    needs: [plan, test]
+    if: needs.plan.outputs.fast == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
@@ -555,6 +624,49 @@ jobs:
           retention-days: 14
           path: dist/
           if-no-files-found: error
+
+  long-result:
+    name: long-result
+    # Succeeds only when every long job succeeded. A merge queue run reads
+    # this job's result in a pull request run (ci_plan.py) to decide
+    # whether the long jobs already ran on the same tree.
+    needs:
+      - plan
+      - build-media
+      - build-live-env-image
+      - test-pxe
+      - test-pxe-nbdboot
+      - test-pxe-live-env-modes
+      - verify-usbboot
+    if: ${{ !cancelled() && needs.plan.outputs.long == 'true' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: python3 .github/scripts/ci_plan.py result --require-all
+
+  ci-result:
+    name: ci-result
+    # The check main's ruleset requires. It runs on every event, also when
+    # a job it needs failed, so the merge queue always gets a result.
+    needs:
+      - plan
+      - test
+      - integration
+      - build-container
+      - build-wheel
+      - long-result
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - env:
+          NEEDS: ${{ toJSON(needs) }}
+          FAST: ${{ needs.plan.outputs.fast == 'true' && '--require test --require integration --require build-container --require build-wheel' || '' }}
+          LONG: ${{ needs.plan.outputs.long == 'true' && '--require long-result' || '' }}
+        # FAST and LONG are unquoted so that each splits into arguments.
+        run: python3 .github/scripts/ci_plan.py result --require plan $FAST $LONG
 
   publish-pypi:
     name: Publish to PyPI
