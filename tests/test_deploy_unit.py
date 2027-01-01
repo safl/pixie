@@ -5,6 +5,7 @@ suite.
 
 from __future__ import annotations
 
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -60,14 +61,25 @@ def test_emit_files_force_overwrites(tmp_path: Path) -> None:
 
 
 def test_compose_yaml_bakes_image_tag() -> None:
-    body = compose_yaml(image="ghcr.io/safl/pixie:0.4.0", admin_password="pw")
-    assert "image: ghcr.io/safl/pixie:0.4.0" in body
+    body = compose_yaml(image="ghcr.io/refenv/pixie:0.4.0", admin_password="pw")
+    assert "image: ghcr.io/refenv/pixie:0.4.0" in body
     assert "network_mode: host" in body
     # PIXIE_ADMIN_PASSWORD gets a compose ``${VAR:-default}`` fallback
     # so an operator who forgets to fill envvars still lands on the
     # baked default; the envvars.example gives them the string to
     # copy-paste.
     assert "PIXIE_ADMIN_PASSWORD: ${PIXIE_ADMIN_PASSWORD:-pw}" in body
+
+
+def test_default_image_repo_is_under_the_repository_owner() -> None:
+    # The release workflow pushes ghcr.io/<repository owner>/pixie; this
+    # keeps the in-tree image name and the repository URL on one owner.
+    pyproject = Path(__file__).resolve().parents[1] / "pyproject.toml"
+    repository = tomllib.loads(pyproject.read_text(encoding="utf-8"))["project"]["urls"][
+        "Repository"
+    ]
+    owner = repository.removeprefix("https://github.com/").split("/")[0]
+    assert f"ghcr.io/{owner}/pixie" == DEFAULT_IMAGE_REPO
 
 
 def test_envvars_example_lists_required_fields() -> None:
@@ -258,10 +270,10 @@ def test_pull_image_streams_when_tool_present(monkeypatch: pytest.MonkeyPatch) -
     )
     calls: list = []
     monkeypatch.setattr(_main.subprocess, "run", lambda cmd, **kw: calls.append((cmd, kw)))
-    _main._pull_image("ghcr.io/safl/pixie:0.4.4")
+    _main._pull_image("ghcr.io/refenv/pixie:0.4.4")
     assert calls, "expected a pull invocation"
     cmd, kw = calls[0]
-    assert cmd == ["/usr/bin/podman", "pull", "ghcr.io/safl/pixie:0.4.4"]
+    assert cmd == ["/usr/bin/podman", "pull", "ghcr.io/refenv/pixie:0.4.4"]
     assert not kw.get("capture_output")  # streamed, not hidden
 
 
@@ -317,9 +329,9 @@ def test_compose_image_reads_image_line(tmp_path: Path) -> None:
     from pixie.deploy import _main
 
     (tmp_path / "compose.yml").write_text(
-        "services:\n  pixie:\n    image: ghcr.io/safl/pixie:1.2.3\n", encoding="utf-8"
+        "services:\n  pixie:\n    image: ghcr.io/refenv/pixie:1.2.3\n", encoding="utf-8"
     )
-    assert _main._compose_image(tmp_path) == "ghcr.io/safl/pixie:1.2.3"
+    assert _main._compose_image(tmp_path) == "ghcr.io/refenv/pixie:1.2.3"
 
 
 def test_compose_image_none_when_absent(tmp_path: Path) -> None:
@@ -705,9 +717,9 @@ def test_purge_images_reports_an_untagged_image_as_not_present_when_latest_is_ab
 
     cli = _FakeCli(monkeypatch, inspect_rc=125)
 
-    assert _main._remove_image("podman", "ghcr.io/safl/pixie") == 0
-    assert "image ghcr.io/safl/pixie not present" in capsys.readouterr().err
+    assert _main._remove_image("podman", "ghcr.io/refenv/pixie") == 0
+    assert "image ghcr.io/refenv/pixie not present" in capsys.readouterr().err
     assert cli.calls == [
-        ["podman", "images", "-q", "ghcr.io/safl/pixie"],
-        ["podman", "image", "inspect", "--format", "{{.Id}}", "ghcr.io/safl/pixie"],
+        ["podman", "images", "-q", "ghcr.io/refenv/pixie"],
+        ["podman", "image", "inspect", "--format", "{{.Id}}", "ghcr.io/refenv/pixie"],
     ]

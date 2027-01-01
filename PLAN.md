@@ -19,8 +19,8 @@ during the design phase; kept up to date as PRs land.
 
 ### Identity + shape
 
-One repo `safl/pixie`. One Python package `pixie`. One container
-`ghcr.io/safl/pixie`. Two CLIs: `pixie` (Rich-based operator TUI, same
+One repo `refenv/pixie`. One Python package `pixie`. One container
+`ghcr.io/refenv/pixie`. Two CLIs: `pixie` (Rich-based operator TUI, same
 shape and strengths as the bty-tui it replaces; runs inside the
 pixie-media live env on target hardware for interactive flashing +
 inventory) and `pixie-lab` (deploy generator, ports bty-lab). One FastAPI
@@ -124,7 +124,7 @@ CI on Python 3.11-3.14 mirroring bty, one FastAPI app with `/healthz`,
 session-cookie login, placeholder dashboard, one Containerfile staging
 the runtime toolchain (nbdkit + plugins, tftpd-hpa, curl, tar, gzip,
 zstd, xz, qemu-utils, ca-certificates). GPL-3.0-only. Publishes to PyPI
-(`pixie-lab`) + ghcr (`ghcr.io/safl/pixie`) on tag.
+(`pixie-lab`) + ghcr (`ghcr.io/refenv/pixie`) on tag.
 
 **PR 2 (shipped) -- catalog + fetch.** Store class + ORAS client +
 catalog state + blob-serve + download pipeline live under

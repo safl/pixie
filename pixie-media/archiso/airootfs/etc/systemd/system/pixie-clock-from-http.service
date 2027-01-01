@@ -1,6 +1,6 @@
 [Unit]
 Description=Step system clock from HTTP Date header (fallback when NTP fails)
-Documentation=https://github.com/safl/pixie
+Documentation=https://github.com/refenv/pixie
 # Run after the network is up enough to do an HTTP request, and
 # after systemd-timesyncd has had a chance to fix the clock the
 # proper way. If timesyncd succeeded, the script's "clock

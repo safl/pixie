@@ -1,6 +1,6 @@
 [Unit]
 Description=pixie on tty1 -- server-driven dispatcher (auto-flash / wizard / no-op)
-Documentation=https://github.com/safl/pixie
+Documentation=https://github.com/refenv/pixie
 # Fires unconditionally on every live env boot. ``pixie`` reads
 # ``pixie.server`` + ``pixie.mac`` from /proc/cmdline (via the
 # /usr/local/sbin/pixie-on-tty1 wrapper), GETs

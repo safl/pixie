@@ -550,7 +550,7 @@ def _build_parser() -> argparse.ArgumentParser:
         prog="pixie-lab",
         description=(
             "pixie deploy generator + convenience CLI. See PLAN.md at "
-            "github.com/safl/pixie for the design rationale."
+            "github.com/refenv/pixie for the design rationale."
         ),
     )
     sub = p.add_subparsers(dest="cmd", required=True)

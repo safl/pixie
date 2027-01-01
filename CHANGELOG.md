@@ -28,6 +28,18 @@ operator-facing summary.
 
 ### Changed
 
+- **pixie moved to `github.com/refenv/pixie`, and releases after 0.9.2
+  publish the container image to `ghcr.io/refenv/pixie`.**
+  `pixie-lab init` and `pixie-lab deploy` pin
+  `ghcr.io/refenv/pixie:<version>`, and the default catalog, the seed
+  catalog's `pixie-live-env` image and the links in the web UI point at
+  `github.com/refenv/pixie`. GitHub redirects the old
+  `github.com/safl/pixie` URLs. `ghcr.io/safl/pixie` keeps the images of
+  0.9.2 and earlier and receives no new tags, and `ghcr.io/refenv/pixie`
+  holds no image of 0.9.2 or earlier. To upgrade a deploy pinned to
+  `ghcr.io/safl/pixie`, change both the owner and the tag in
+  `compose.yml`, or run `pixie-lab init --force` from the new
+  `pixie-lab`.
 - **The live-env wizard and the server read catalog.toml with one
   parser.** It drops a row that lacks a name, `src` or format, has a
   `src` that is not `oras://`, `http://` or `https://`, has a `sha256`

@@ -1,6 +1,6 @@
 [Unit]
 Description=pixie boot banner -- step 3 of 3 (multi-user reached)
-Documentation=https://github.com/safl/pixie
+Documentation=https://github.com/refenv/pixie
 # Just after multi-user.target. The banner is informational --
 # DO NOT add ``Before=pixie-on-tty1.service`` here even though
 # it would read nicely: that unit is itself ``WantedBy=multi-

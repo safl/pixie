@@ -12,7 +12,7 @@
 
 iso_name="pixie-usbboot-pc"
 iso_label="PIXIE_$(date --date="@${SOURCE_DATE_EPOCH:-$(date +%s)}" +%y%m)"
-iso_publisher="pixie <https://github.com/safl/pixie>"
+iso_publisher="pixie <https://github.com/refenv/pixie>"
 iso_application="pixie live env (flash / inventory / operator TUI)"
 iso_version="__PIXIE_VERSION__"
 install_dir="arch"

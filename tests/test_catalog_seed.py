@@ -73,7 +73,7 @@ def test_bundled_catalog_matches_the_supported_images() -> None:
 
 
 def test_default_catalog_url_points_at_pixie_not_nosi() -> None:
-    assert "safl/pixie/releases" in DEFAULT_CATALOG_URL
+    assert "refenv/pixie/releases" in DEFAULT_CATALOG_URL
     assert "nosi" not in DEFAULT_CATALOG_URL
 
 

@@ -102,17 +102,17 @@ envvars + a fresh admin password - purge with `--all`, then
 ### Upgrade the image
 
 `pixie-lab init` pins the container to a specific published tag, e.g.
-`image: ghcr.io/safl/pixie:0.4.0`, in `compose.yml`. To upgrade, point
+`image: ghcr.io/refenv/pixie:<version>`, in `compose.yml`. To upgrade, point
 that tag at the new version and recreate; state in `data/` survives
 untouched:
 
 ```
-# edit compose.yml: image: ghcr.io/safl/pixie:<new-version>
+# edit compose.yml: image: ghcr.io/refenv/pixie:<new-version>
 cd /opt/pixie && COMPOSE_ENV_FILES=envvars podman compose pull && \
     COMPOSE_ENV_FILES=envvars podman compose up -d
 ```
 
-`pixie-lab init --force --image ghcr.io/safl/pixie:<new-version>` will
+`pixie-lab init --force --image ghcr.io/refenv/pixie:<new-version>` will
 rewrite `compose.yml` to the new tag for you (it leaves `data/` and
 `envvars` alone). If you build the image yourself, tag your build to
 match the `image:` line in `compose.yml` (or set `image:` to your local
