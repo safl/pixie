@@ -25,7 +25,7 @@ netboot_src = "oras://ghcr.io/refenv/nosi/arch-headless-netboot:latest"
 # The stable release-asset URL the shipped catalog entry references
 # (``.../releases/latest/download/pixie-live-env-x86_64.img.gz``), so a
 # fresh pixie can Fetch it from the Catalog tab like any nosi image.
-catalog_src = "https://github.com/safl/pixie/releases/latest/download/pixie-live-env-x86_64.img.gz"
+catalog_src = "https://github.com/refenv/pixie/releases/latest/download/pixie-live-env-x86_64.img.gz"
 
 image_name = "pixie-live-env"
 

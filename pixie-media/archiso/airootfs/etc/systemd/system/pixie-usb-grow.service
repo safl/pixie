@@ -1,6 +1,6 @@
 [Unit]
 Description=Grow PIXIE_IMGS partition to fill the USB on first boot
-Documentation=https://github.com/safl/pixie
+Documentation=https://github.com/refenv/pixie
 # Skip cleanly when the USB doesn't have a PIXIE_IMGS partition
 # (Ventoy / loopback boot path -- pixie-images-discover.service
 # handles those).

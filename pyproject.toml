@@ -51,8 +51,8 @@ pixie = "pixie.tui:main"
 pixie-lab = "pixie.deploy:main"
 
 [project.urls]
-Homepage = "https://github.com/safl/pixie"
-Repository = "https://github.com/safl/pixie"
+Homepage = "https://github.com/refenv/pixie"
+Repository = "https://github.com/refenv/pixie"
 
 [build-system]
 requires = ["hatchling"]

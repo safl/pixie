@@ -1,6 +1,6 @@
 [Unit]
 Description=pixie boot banner -- step 1 of 3 (early)
-Documentation=https://github.com/safl/pixie
+Documentation=https://github.com/refenv/pixie
 # Ordered as early as possible: just after the kernel hands
 # off to systemd, before sysinit.target completes. The
 # operator's first visible pixie identity marker.

@@ -13,8 +13,8 @@ FROM ubuntu:26.04
 ARG PIXIE_VERSION=dev
 LABEL org.opencontainers.image.title="pixie" \
       org.opencontainers.image.description="Bare-metal netboot appliance: catalog + fetch + NBD + PXE + TFTP + operator TUI in one container" \
-      org.opencontainers.image.source="https://github.com/safl/pixie" \
-      org.opencontainers.image.url="https://github.com/safl/pixie" \
+      org.opencontainers.image.source="https://github.com/refenv/pixie" \
+      org.opencontainers.image.url="https://github.com/refenv/pixie" \
       org.opencontainers.image.licenses="GPL-3.0-only" \
       org.opencontainers.image.version="${PIXIE_VERSION}"
 

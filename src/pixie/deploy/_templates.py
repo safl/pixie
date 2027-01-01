@@ -7,7 +7,7 @@ layer for three files reads as ceremony.
 
 The compose file emits ONE service on ``--network=host``. The image
 tag is set at generation time, so ``pixie-lab init`` from pixie-lab
-X.Y.Z pins the container at ``ghcr.io/safl/pixie:X.Y.Z``; the operator
+X.Y.Z pins the container at ``ghcr.io/refenv/pixie:X.Y.Z``; the operator
 can pass ``--image`` or edit the tag later to track ``:latest``.
 """
 
@@ -15,7 +15,7 @@ from __future__ import annotations
 
 from typing import Any
 
-DEFAULT_IMAGE_REPO = "ghcr.io/safl/pixie"
+DEFAULT_IMAGE_REPO = "ghcr.io/refenv/pixie"
 DEFAULT_ADMIN_PASSWORD = "pixie"
 
 # NBD supervisor's default port range base -- kept in lockstep with
@@ -125,7 +125,7 @@ Or ``pixie-lab purge`` from this directory.
 
 ## Docs
 
-See ``PLAN.md`` at github.com/safl/pixie for the design rationale
+See ``PLAN.md`` at github.com/refenv/pixie for the design rationale
 and roadmap.
 """
 

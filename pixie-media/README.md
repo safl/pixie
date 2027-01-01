@@ -99,6 +99,6 @@ the same against the freshly built artifact.
 ## Status
 
 The usbboot-pc ISO ships on every tagged release at
-[the GitHub releases page](https://github.com/safl/pixie/releases).
+[the GitHub releases page](https://github.com/refenv/pixie/releases).
 Most operators never run this build pipeline themselves; `pixie-media/`
 exists for contributors who want to modify the image.

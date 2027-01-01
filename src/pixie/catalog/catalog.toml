@@ -106,7 +106,7 @@ description = "Netboot bundle for fedora-44-headless: vmlinuz + initrd so pixie 
 # only touches userspace, so the kernel/initrd are reused unchanged.
 [[images]]
 name = "pixie-live-env"
-src = "https://github.com/safl/pixie/releases/latest/download/pixie-live-env-x86_64.img.gz"
+src = "https://github.com/refenv/pixie/releases/latest/download/pixie-live-env-x86_64.img.gz"
 format = "img.gz"
 arch = "x86_64"
 description = "pixie live-env (nosi arch-headless + the pixie CLI + pixie-on-tty1 service). nbdbooted ephemerally for the live-env boot modes; set PIXIE_LIVE_ENV_IMAGE_SHA to its content_sha256."

@@ -1,6 +1,6 @@
 [Unit]
 Description=Mount PIXIE_IMGS partition at /var/lib/pixie/images
-Documentation=https://github.com/safl/pixie
+Documentation=https://github.com/refenv/pixie
 # systemd mount unit names must match the mount path with ``/``
 # replaced by ``-``; this unit's filename is therefore
 # ``var-lib-pixie-images.mount`` and ``Where=`` MUST be

@@ -343,7 +343,7 @@ def collect_lshw(*, timeout: float = 30.0) -> object | None:
 # netboot-capable nosi subset) shipped as a pixie release asset, so the
 # live-env wizard defaults to the same set the appliance seeds rather
 # than the full upstream nosi catalog.
-_PIXIE_DEFAULT_CATALOG_URL = "https://github.com/safl/pixie/releases/latest/download/catalog.toml"
+_PIXIE_DEFAULT_CATALOG_URL = "https://github.com/refenv/pixie/releases/latest/download/catalog.toml"
 # The full upstream nosi catalog (every flashable variant incl freebsd +
 # the desktop/proxmox/rpios shapes). Mirrors NOSI_CATALOG_URL in
 # pixie.catalog + the appliance's "Fetch latest catalog" button;

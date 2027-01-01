@@ -76,7 +76,7 @@ CONTENT_SHA_BASENAME = "pixie-live-env-x86_64.content-sha256"
 DEFAULT_BASE_SRC = "oras://ghcr.io/refenv/nosi/arch-headless:latest"
 DEFAULT_NETBOOT_SRC = "oras://ghcr.io/refenv/nosi/arch-headless-netboot:latest"
 DEFAULT_CATALOG_SRC = (
-    "https://github.com/safl/pixie/releases/latest/download/pixie-live-env-x86_64.img.gz"
+    "https://github.com/refenv/pixie/releases/latest/download/pixie-live-env-x86_64.img.gz"
 )
 DEFAULT_IMAGE_NAME = "pixie-live-env"
 

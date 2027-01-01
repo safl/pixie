@@ -1,6 +1,6 @@
 [Unit]
 Description=pixie boot banner -- step 2 of 3 (network online)
-Documentation=https://github.com/safl/pixie
+Documentation=https://github.com/refenv/pixie
 # After the network is up. The mid-boot heartbeat: if the
 # operator sees step 1 but never sees step 2, the wedge is
 # in network bring-up (DHCP timeout, NIC driver hang,

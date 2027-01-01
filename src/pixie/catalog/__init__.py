@@ -29,7 +29,7 @@ from importlib.resources import files
 # the netboot-capable images pixie tests + supports), NOT the upstream
 # nosi catalog. Operators can still import the full nosi catalog by URL;
 # this is just the convenience default.
-DEFAULT_CATALOG_URL = "https://github.com/safl/pixie/releases/latest/download/catalog.toml"
+DEFAULT_CATALOG_URL = "https://github.com/refenv/pixie/releases/latest/download/catalog.toml"
 
 # The full upstream nosi catalog (every flashable variant: all distros +
 # desktop / proxmox / rpios + freebsd, rolling ``:latest`` tags). The

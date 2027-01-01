@@ -1,6 +1,6 @@
 [Unit]
 Description=Discover pixie image catalog on attached block devices
-Documentation=https://github.com/safl/pixie
+Documentation=https://github.com/refenv/pixie
 # Best-effort discovery for the case where the live env is loaded
 # via Ventoy / piKVM / JetKVM and the pixie.iso's internal
 # PIXIE_IMGS partition isn't enumerated by the booted kernel. The
